@@ -7,9 +7,13 @@
  */
 export function bindVisibility(lc) {
   if (typeof document === 'undefined') return;
-  lc.scope().addEventListener(document, 'visibilitychange', () => {
+  lc.scope().addEventListener(document, 'visibilitychange', (event) => {
     const hidden = document.visibilityState === 'hidden';
-    lc.run('visibilityChange', { hidden });
-    lc.run(hidden ? 'pageHide' : 'pageRestore', { hidden, source: 'visibilitychange' });
+    lc.run('visibilityChange', { hidden, raw: event });
+    lc.run(hidden ? 'pageHide' : 'pageRestore', {
+      hidden,
+      source: 'visibilitychange',
+      raw: event,
+    });
   });
 }

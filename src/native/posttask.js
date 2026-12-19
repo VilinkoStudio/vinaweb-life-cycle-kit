@@ -23,7 +23,7 @@ export function postTask(lc, fn, priority = 'user-visible') {
     lc.scope().onCleanup(() => controller.abort());
     return scheduler.postTask(
       (arg) => {
-        lc.run(type, { arg, priority });
+        lc.run(type, { arg, priority, raw: arg });
         return fn(arg);
       },
       { priority, signal: controller.signal },
@@ -40,7 +40,7 @@ export function postTask(lc, fn, priority = 'user-visible') {
   return new Promise((resolve, reject) => {
     schedule(() => {
       try {
-        lc.run(type, { priority });
+        lc.run(type, { priority, raw: undefined });
         Promise.resolve(fn()).then(resolve, reject);
       } catch (err) {
         reject(err);

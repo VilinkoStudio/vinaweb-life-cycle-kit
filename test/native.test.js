@@ -17,6 +17,7 @@ if (win.IntersectionObserver) globalThis.IntersectionObserver = win.Intersection
 
 const { createLifecycle } = await import('../src/lifecycle.js');
 const { bindLazy } = await import('../src/native/lazy.js');
+const { ElemStatus, getState } = await import('../src/runtime/element-state.js');
 
 const lc = createLifecycle({ autoBoot: true });
 
@@ -29,13 +30,18 @@ test('popover：toggle 触发 popoverOpen/popoverClose 并联动 inert', () => {
   document.body.append(sibling, pop);
 
   const calls = [];
-  const offOpen = lc.on('popoverOpen', (ctx) => calls.push(`open:${ctx.el.id}`));
+  let openContext = null;
+  const offOpen = lc.on('popoverOpen', (ctx) => {
+    openContext = ctx;
+    calls.push(`open:${ctx.el.id}`);
+  });
   const offClose = lc.on('popoverClose', (ctx) => calls.push(`close:${ctx.el.id}`));
   try {
     const openEvent = new win.Event('toggle');
     Object.defineProperty(openEvent, 'newState', { value: 'open' });
     pop.dispatchEvent(openEvent);
     assert.deepEqual(calls, ['open:popover-target']);
+    assert.equal(openContext.raw, openEvent);
     assert.equal(sibling.hasAttribute('inert'), true);
     assert.equal(pop.hasAttribute('inert'), false);
 
@@ -188,5 +194,76 @@ test('lazy：loading="lazy" 资源 load 后触发 resourceLoaded', () => {
   } finally {
     off();
     img.remove();
+  }
+});
+
+test('元素：async mount hook settle 后状态迁移到 READY', async () => {
+  const isolated = createLifecycle({ autoBoot: false });
+  const el = document.createElement('div');
+  document.body.appendChild(el);
+  let settled = false;
+  const off = isolated.on('mount', async () => {
+    await Promise.resolve();
+    settled = true;
+  });
+  try {
+    const scope = isolated.element(el, {});
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(settled, true);
+    assert.equal(getState(el).status, ElemStatus.READY);
+    scope.dispose();
+  } finally {
+    off();
+    el.remove();
+  }
+});
+
+test('pagehide 不销毁根 scope，bfcache pageshow 仍触发 pageRestore', () => {
+  const isolated = createLifecycle({ autoBoot: true });
+  const rootScope = isolated.scope();
+  let restored = false;
+  isolated.on('pageRestore', () => {
+    restored = true;
+  });
+  try {
+    const hideEvent = new win.Event('pagehide');
+    Object.defineProperty(hideEvent, 'persisted', { value: true });
+    win.dispatchEvent(hideEvent);
+    assert.equal(rootScope.disposed, false);
+
+    const showEvent = new win.Event('pageshow');
+    Object.defineProperty(showEvent, 'persisted', { value: true });
+    win.dispatchEvent(showEvent);
+    assert.equal(restored, true);
+  } finally {
+    isolated.reset();
+  }
+});
+
+test('事件前缀可配置，domEvents:false 时不派发事件', () => {
+  const custom = createLifecycle({ autoBoot: false, eventPrefix: 'app:' });
+  let seen = 0;
+  const handler = () => {
+    seen += 1;
+  };
+  document.addEventListener('app:popoverOpen', handler);
+  try {
+    custom.run('popoverOpen', {});
+    assert.equal(seen, 1);
+  } finally {
+    document.removeEventListener('app:popoverOpen', handler);
+  }
+
+  const quiet = createLifecycle({ autoBoot: false, domEvents: false });
+  let quietSeen = 0;
+  const quietHandler = () => {
+    quietSeen += 1;
+  };
+  document.addEventListener('lc:popoverOpen', quietHandler);
+  try {
+    quiet.run('popoverOpen', {});
+    assert.equal(quietSeen, 0);
+  } finally {
+    document.removeEventListener('lc:popoverOpen', quietHandler);
   }
 });

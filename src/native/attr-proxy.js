@@ -35,6 +35,14 @@ export function createPropProxy(el, lc) {
       const oldValue = t[key];
       if (Object.is(oldValue, value)) return true;
       t[key] = value;
+      // 同步写回 DOM，使 props.checked = true 真正反映到元素上。
+      if (typeof key === 'string' && el && key in el) {
+        try {
+          el[key] = value;
+        } catch {
+          // 只读属性忽略，仅保留代理内部状态与通知
+        }
+      }
       const existing = pending.get(key);
       if (existing) {
         existing.newValue = value;

@@ -25,6 +25,7 @@ export function bindPopover(root, lc) {
         state: e.newState ?? (open ? 'open' : 'closed'),
         source: e.source,
         event: e,
+        raw: e,
       });
       if (open) applyInertBackground(el, lc);
       else removeInertBackground(el, lc);

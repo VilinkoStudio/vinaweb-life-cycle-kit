@@ -1,0 +1,9 @@
+node_modules/
+test/
+.github/
+.gitignore
+.npmignore
+CONTRIBUTING.md
+SECURITY.md
+CHANGELOG.md
+*.log

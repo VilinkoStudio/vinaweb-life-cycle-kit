@@ -14,7 +14,6 @@ import { bindContentVis } from '../native/content-vis.js';
 import { bindLazy } from '../native/lazy.js';
 import { bindPicture } from '../native/picture.js';
 import { bindViewTransition } from '../native/view-transition.js';
-import { bindEvents } from './events.js';
 import { scanDeclarative, resetDeclarative } from './declarative.js';
 
 /**
@@ -36,18 +35,18 @@ export function createBoot(lc) {
     bindFocus(lc);
     bindStreaming(document, lc);
     bindContentVis(document, lc);
+    // bindResources 先注册捕获阶段 load 监听，保证 resourceLoaded 载荷带 url
+    bindResources(document, lc);
     bindLazy(document, lc);
     bindPicture(document, lc);
-    bindResources(document, lc);
     bindVisibility(lc);
     bindViewTransition(lc);
-    bindEvents(lc);
   }
 
   function handleReady() {
     if (readyFired) return;
     readyFired = true;
-    lc.runSync('ready', {});
+    lc.runSync('ready', { raw: document });
     if (typeof document !== 'undefined') {
       scanDeclarative(document, lc);
       bindUpgrade(document, lc);

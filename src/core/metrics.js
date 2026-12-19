@@ -13,7 +13,7 @@ export function configureMetrics(options) {
 
 /**
  * 上报一次 hook 执行耗时。
- * @param {{ type: string, hookId?: number, cost: number, start?: number, end?: number, lc?: object }} metric 打点
+ * @param {{ type: string, hookId?: number, cost: number, start?: number, end?: number, status?: 'complete'|'error'|'timeout', lc?: object }} metric 打点
  * @returns {void}
  */
 export function emitMetric(metric) {

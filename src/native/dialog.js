@@ -21,10 +21,10 @@ export function bindDialog(root, lc) {
   const scope = lc.scope();
   const opened = new WeakSet();
 
-  function notifyOpen(el, event) {
+  function notifyOpen(el, event, raw = event) {
     if (opened.has(el)) return;
     opened.add(el);
-    lc.run('dialogOpen', { el, event });
+    lc.run('dialogOpen', { el, event, raw });
     if (isModal(el)) applyInertBackground(el, lc);
   }
 
@@ -50,7 +50,7 @@ export function bindDialog(root, lc) {
     (e) => {
       const el = e.target;
       if (!el || el.tagName !== 'DIALOG') return;
-      lc.run('dialogClose', { el, returnValue: el.returnValue, event: e });
+      lc.run('dialogClose', { el, returnValue: el.returnValue, event: e, raw: e });
       opened.delete(el);
       removeInertBackground(el, lc);
     },
@@ -63,7 +63,7 @@ export function bindDialog(root, lc) {
     (e) => {
       const el = e.target;
       if (!el || el.tagName !== 'DIALOG') return;
-      const results = lc.runSync('dialogCancel', { el, event: e });
+      const results = lc.runSync('dialogCancel', { el, event: e, raw: e });
       if (results.some((result) => result === true)) e.preventDefault();
     },
     true,
@@ -75,7 +75,20 @@ export function bindDialog(root, lc) {
     (e) => {
       const el = e.target;
       if (!el || el.tagName !== 'DIALOG') return;
-      lc.run('dialogBackdropClick', { el, event: e });
+      // e.target === dialog 也可能是点击了 dialog 自身的 padding。
+      // 只有坐标落在 dialog 边框之外才视为 backdrop 点击。
+      const rect =
+        typeof el.getBoundingClientRect === 'function'
+          ? el.getBoundingClientRect()
+          : null;
+      const { clientX: x, clientY: y } = e;
+      const isBackdrop =
+        !!rect &&
+        Number.isFinite(x) &&
+        Number.isFinite(y) &&
+        (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom);
+      if (!isBackdrop) return;
+      lc.run('dialogBackdropClick', { el, event: e, raw: e, isBackdrop: true });
     },
     true,
   );
@@ -85,7 +98,7 @@ export function bindDialog(root, lc) {
       for (const mutation of mutations) {
         const el = mutation.target;
         if (!el || el.tagName !== 'DIALOG') continue;
-        if (el.hasAttribute('open')) notifyOpen(el, null);
+        if (el.hasAttribute('open')) notifyOpen(el, null, mutation);
         else opened.delete(el);
       }
     });

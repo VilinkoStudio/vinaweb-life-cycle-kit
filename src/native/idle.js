@@ -12,7 +12,7 @@ import { handleError } from '../core/errors.js';
 export function scheduleIdle(lc, fn, options = {}) {
   const scope = lc.scope();
   const run = (deadline) => {
-    lc.run('idle', { deadline, fn });
+    lc.run('idle', { deadline, fn, raw: deadline });
     try {
       if (typeof fn === 'function') fn(deadline);
     } catch (err) {

@@ -11,6 +11,11 @@ import { emitMetric } from './metrics.js';
 import { createLogger } from './logger.js';
 import { withTimeout, runSeries } from '../runtime/async-hook.js';
 import { emitBridgeEvent } from '../api/events.js';
+import {
+  ELEMENT_ONLY,
+  DEFERRED_PENDING,
+  ON_DEFERRED_SETTLED,
+} from './symbols.js';
 
 /**
  * 判断函数是否 async 函数。
@@ -65,7 +70,7 @@ export function createScheduler(registry, options = {}) {
   function collect(type, context) {
     const hooks = registry.get(type).filter((hook) => {
       const bound = hook.options?._element;
-      if (context?._elementOnly) {
+      if (context?.[ELEMENT_ONLY]) {
         return bound !== undefined && bound !== null && bound === context.el;
       }
       if (bound !== undefined && bound !== null) {
@@ -99,16 +104,65 @@ export function createScheduler(registry, options = {}) {
     });
   }
 
-  function metric(hook, start, end) {
+  function metric(hook, start, end, status = 'complete') {
     emitMetric({
       type: hook.type,
       hookId: hook.id,
       cost: end - start,
       start,
       end,
+      status,
       lc,
       options: lc ? undefined : instanceOptions,
     });
+  }
+
+  function createHookContext(context) {
+    const controller = new AbortController();
+    const cleanups = [];
+    let finished = false;
+
+    function runCleanups() {
+      const list = cleanups.splice(0).reverse();
+      for (const fn of list) {
+        try {
+          fn();
+        } catch (err) {
+          handleError(err, { type: 'cleanup', lc });
+        }
+      }
+    }
+
+    function finish(reason) {
+      if (finished) return;
+      finished = true;
+      try {
+        controller.abort(reason);
+      } catch {
+        controller.abort();
+      }
+      runCleanups();
+    }
+
+    function onCleanup(fn) {
+      if (typeof fn !== 'function') return () => {};
+      if (finished) {
+        try {
+          fn();
+        } catch (err) {
+          handleError(err, { type: 'cleanup', lc });
+        }
+        return () => {};
+      }
+      cleanups.push(fn);
+      return () => {
+        const index = cleanups.indexOf(fn);
+        if (index >= 0) cleanups.splice(index, 1);
+      };
+    }
+
+    const hookContext = { ...context, signal: controller.signal, onCleanup };
+    return { controller, hookContext, finish };
   }
 
   function runSync(type, context = {}) {
@@ -125,16 +179,18 @@ export function createScheduler(registry, options = {}) {
         continue;
       }
       const start = now();
+      const { hookContext, finish } = createHookContext(context);
       let result;
       let failed = false;
       try {
-        result = hook.fn(context);
+        result = hook.fn(hookContext);
       } catch (err) {
         failed = true;
-        report(hook, context, err);
+        finish('error');
+        report(hook, hookContext, err);
       }
       const end = now();
-      metric(hook, start, end);
+      metric(hook, start, end, failed ? 'error' : 'complete');
       if (
         result !== null &&
         (typeof result === 'object' || typeof result === 'function') &&
@@ -145,12 +201,13 @@ export function createScheduler(registry, options = {}) {
           hookId: hook.id,
         });
         try {
-          result.catch?.((err) => report(hook, context, err));
+          result.catch?.((err) => report(hook, hookContext, err));
         } catch {
         }
       } else if (!failed) {
         results.push(result);
       }
+      if (!failed) finish('complete');
       emitBridgeEvent(lc, type, context);
     }
     return results;
@@ -170,19 +227,22 @@ export function createScheduler(registry, options = {}) {
     for (const hook of hooks) {
       if (!allowOnce(hook, context)) continue;
       const start = now();
+      const { hookContext, finish } = createHookContext(context);
       let result;
       let failed = false;
       try {
-        result = hook.fn(context);
+        result = hook.fn(hookContext);
       } catch (err) {
         failed = true;
-        report(hook, context, err);
+        finish('error');
+        report(hook, hookContext, err);
       }
       if (isPromise(result)) {
-        tail.push({ hook, start, promise: result });
+        tail.push({ hook, start, promise: result, finish, timedOut: false });
       } else {
+        if (!failed) finish('complete');
         const end = now();
-        metric(hook, start, end);
+        metric(hook, start, end, failed ? 'error' : 'complete');
         if (!failed) results.push(result);
         emitBridgeEvent(lc, type, context);
       }
@@ -190,30 +250,40 @@ export function createScheduler(registry, options = {}) {
 
     if (tail.length) {
       try {
-        context._deferredPending = tail.length;
+        context[DEFERRED_PENDING] = tail.length;
       } catch {
       }
       queueMicrotask(() => {
         Promise.allSettled(
-          tail.map(({ hook, promise }) =>
-            withTimeout(promise, timeout, () => {
+          tail.map((entry) =>
+            withTimeout(entry.promise, timeout, () => {
+              entry.timedOut = true;
+              entry.finish('timeout');
               logger.warn(`hook "${type}" 超时（${timeout}ms）`, {
                 type,
-                hookId: hook.id,
+                hookId: entry.hook.id,
               });
             }),
           ),
         ).then((settled) => {
           settled.forEach((outcome, index) => {
-            const { hook, start } = tail[index];
+            const entry = tail[index];
             const end = now();
-            if (outcome.status === 'rejected') report(hook, context, outcome.reason);
-            metric(hook, start, end);
+            const status = entry.timedOut
+              ? 'timeout'
+              : outcome.status === 'rejected'
+                ? 'error'
+                : 'complete';
+            entry.finish(status);
+            if (outcome.status === 'rejected') {
+              report(entry.hook, context, outcome.reason);
+            }
+            metric(entry.hook, entry.start, end, status);
             emitBridgeEvent(lc, type, context);
           });
-          if (typeof context._onDeferredSettled === 'function') {
+          if (typeof context[ON_DEFERRED_SETTLED] === 'function') {
             try {
-              context._onDeferredSettled();
+              context[ON_DEFERRED_SETTLED]();
             } catch (err) {
               handleError(err, { type, lc });
             }
@@ -222,12 +292,12 @@ export function createScheduler(registry, options = {}) {
       });
     } else {
       try {
-        context._deferredPending = 0;
+        context[DEFERRED_PENDING] = 0;
       } catch {
       }
-      if (typeof context._onDeferredSettled === 'function') {
+      if (typeof context[ON_DEFERRED_SETTLED] === 'function') {
         try {
-          context._onDeferredSettled();
+          context[ON_DEFERRED_SETTLED]();
         } catch (err) {
           handleError(err, { type, lc });
         }
@@ -244,22 +314,32 @@ export function createScheduler(registry, options = {}) {
       emitBridgeEvent(lc, type, context);
       return Promise.resolve([]);
     }
-    return runSeries(hooks, context, async (hook, ctx) => {
+    const runnableHooks = hooks.map((hook) => ({
+      ...hook,
+      options: { ...hook.options, lc },
+    }));
+    return runSeries(runnableHooks, context, async (hook, ctx) => {
       const start = now();
+      const { hookContext, finish } = createHookContext(ctx);
+      let timedOut = false;
       try {
-        const value = await withTimeout(hook.fn(ctx), timeout, () => {
+        const value = await withTimeout(hook.fn(hookContext), timeout, () => {
+          timedOut = true;
+          finish('timeout');
           logger.warn(`hook "${type}" 超时（${timeout}ms）`, {
             type,
             hookId: hook.id,
           });
         });
         const end = now();
-        metric(hook, start, end);
+        metric(hook, start, end, timedOut ? 'timeout' : 'complete');
         emitBridgeEvent(lc, type, ctx);
+        if (!timedOut) finish('complete');
         return value;
       } catch (err) {
         const end = now();
-        metric(hook, start, end);
+        finish('error');
+        metric(hook, start, end, timedOut ? 'timeout' : 'error');
         emitBridgeEvent(lc, type, ctx);
         throw err;
       }

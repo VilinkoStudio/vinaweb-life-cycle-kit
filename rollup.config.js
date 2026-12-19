@@ -2,36 +2,48 @@
 import { nodeResolve } from '@rollup/plugin-node-resolve';
 import terser from '@rollup/plugin-terser';
 
-const input = 'src/index.js';
+const esmInput = 'src/index.js';
+const autoInput = 'src/auto-entry.js';
+
+const nodeResolvePlugin = () => nodeResolve();
 
 export default [
   {
-    input,
+    input: esmInput,
     output: {
       file: 'dist/lifecycle-kit.esm.js',
       format: 'es',
     },
-    plugins: [nodeResolve()],
+    plugins: [nodeResolvePlugin()],
   },
   {
-    input,
+    input: esmInput,
     output: {
       file: 'dist/lifecycle-kit.cjs',
       format: 'cjs',
       exports: 'named',
     },
-    plugins: [nodeResolve()],
+    plugins: [nodeResolvePlugin()],
   },
   {
-    input,
+    input: autoInput,
     output: {
       file: 'dist/lifecycle-kit.iife.js',
       format: 'iife',
       name: 'LifecycleKit',
-      exports: 'named',
-      footer:
-        "if (typeof window !== 'undefined' && window.LC) { window.LifecycleKit = window.LC; }",
+      exports: 'default',
     },
-    plugins: [nodeResolve(), terser()],
+    plugins: [nodeResolvePlugin(), terser()],
+  },
+  {
+    input: autoInput,
+    output: {
+      file: 'auto.js',
+      format: 'iife',
+      name: 'LifecycleKit',
+      exports: 'default',
+      banner: '/* lifecycle-kit 自动安装脚本（由 src/ 构建生成，请勿手动编辑） */',
+    },
+    plugins: [nodeResolvePlugin()],
   },
 ];

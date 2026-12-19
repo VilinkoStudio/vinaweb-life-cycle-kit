@@ -4,12 +4,17 @@ import { createRegistry } from './core/hook-registry.js';
 import { createScheduler, isAsyncFunction } from './core/scheduler.js';
 import { createLogger } from './core/logger.js';
 import { HOOK_KINDS, defineHookKind } from './core/hook-kind.js';
-import { handleError, configureErrors } from './core/errors.js';
+import {
+  handleError,
+  configureErrors,
+  clearReportQueue,
+} from './core/errors.js';
 import { configureMetrics } from './core/metrics.js';
+import { ELEMENT_ONLY } from './core/symbols.js';
 import { createScope } from './scope/scope.js';
 import { createElementManager } from './dom/element.js';
 import { createContract } from './runtime/contract.js';
-import { isSSR, warnSSR } from './runtime/ssr.js';
+import { isSSR, isWorker, warnSSR } from './runtime/ssr.js';
 import { createBoot } from './api/boot.js';
 import { createPropProxy } from './native/attr-proxy.js';
 import {
@@ -29,20 +34,39 @@ export const VERSION = '0.1.0';
 export function createLifecycle(userOptions = {}) {
   const deferBoot = !!userOptions._deferBoot;
   const detectedSSR = isSSR();
+  const worker = isWorker();
   const options = {
     debug: false,
     ssr: detectedSSR,
     autoBoot: true,
     hookTimeout: 3000,
     domEvents: true,
+    eventPrefix: 'lc:',
+    trustedTypes: 'auto',
+    trustedTypesPolicyName: 'lifecycle-kit',
     ...userOptions,
   };
   options.ssr = userOptions.ssr === undefined ? detectedSSR : !!userOptions.ssr;
   options.autoBoot = userOptions.autoBoot === undefined ? true : !!userOptions.autoBoot;
   options.domEvents = userOptions.domEvents === undefined ? true : !!userOptions.domEvents;
+  options.eventPrefix = userOptions.eventPrefix === undefined ? 'lc:' : userOptions.eventPrefix;
+  options.trustedTypes = userOptions.trustedTypes === undefined ? 'auto' : userOptions.trustedTypes;
+  options.trustedTypesPolicyName =
+    userOptions.trustedTypesPolicyName ??
+    userOptions.trustedTypesPolicy ??
+    'lifecycle-kit';
   delete options._deferBoot;
 
   const logger = createLogger(options);
+  const domDisabled = options.ssr;
+  if (worker) {
+    logger.warn(
+      options.ssr
+        ? 'Worker 环境：未检测到 DOM，DOM 相关 hook 已禁用；可通过 ssr: false 显式覆盖'
+        : 'Worker 环境：缺少 document，DOM 相关 hook 可能不可用',
+      { worker: true, ssr: options.ssr },
+    );
+  }
   configureErrors(options);
   configureMetrics(options);
   const registry = createRegistry();
@@ -61,23 +85,65 @@ export function createLifecycle(userOptions = {}) {
       logger.warn('同步 hook "ready" 不能是 async 函数，已跳过', { type: 'ready' });
       return;
     }
+    const controller = new AbortController();
+    const cleanups = [];
+    let finished = false;
+
+    function finish(reason) {
+      if (finished) return;
+      finished = true;
+      try {
+        controller.abort(reason);
+      } catch {
+        controller.abort();
+      }
+      const list = cleanups.splice(0).reverse();
+      for (const cleanup of list) {
+        try {
+          cleanup();
+        } catch (err) {
+          handleError(err, { type: 'cleanup', lc });
+        }
+      }
+    }
+
+    function onCleanup(fn) {
+      if (typeof fn !== 'function') return () => {};
+      if (finished) {
+        try {
+          fn();
+        } catch (err) {
+          handleError(err, { type: 'cleanup', lc });
+        }
+        return () => {};
+      }
+      cleanups.push(fn);
+      return () => {
+        const index = cleanups.indexOf(fn);
+        if (index >= 0) cleanups.splice(index, 1);
+      };
+    }
+
     try {
-      fn(ctx);
+      fn({ ...ctx, signal: controller.signal, onCleanup });
     } catch (err) {
+      finish('error');
       handleError(err, {
         type: 'ready',
         meta: ctx,
         fatal: !!hookOptions.fatal,
         lc,
       });
+      return;
     }
+    finish('complete');
   }
 
   function on(type, fn, hookOptions = {}) {
     if (typeof type !== 'string' || typeof fn !== 'function') return () => {};
 
-    if (options.ssr) {
-      if (type === 'ready') {
+    if (domDisabled) {
+      if (type === 'ready' && options.ssr) {
         invokeReady(fn, { ssr: true, phase: 'ready' }, hookOptions);
         return () => {};
       }
@@ -124,7 +190,7 @@ export function createLifecycle(userOptions = {}) {
 
   function element(el, hooks, elementOptions = {}) {
     if (!el) return root().createChild();
-    if (options.ssr) {
+    if (domDisabled) {
       warnSSR('element', logger);
       return root().createChild();
     }
@@ -168,12 +234,14 @@ export function createLifecycle(userOptions = {}) {
     return lc._scheduler.run(type, { ...context, simulated: true });
   }
 
-  function safeHTML(targetScope, el, html) {
-    safeHTMLImpl(targetScope ?? root(), el, html);
+  function safeHTML(targetScope, el, html, callOptions) {
+    const resolved = callOptions ? { ...options, ...callOptions } : options;
+    safeHTMLImpl(targetScope ?? root(), el, html, resolved);
   }
 
-  function safeSetAttribute(targetScope, el, name, value) {
-    safeSetAttributeImpl(targetScope ?? root(), el, name, value);
+  function safeSetAttribute(targetScope, el, name, value, callOptions) {
+    const resolved = callOptions ? { ...options, ...callOptions } : options;
+    safeSetAttributeImpl(targetScope ?? root(), el, name, value, resolved);
   }
 
   function boot(bootRoot) {
@@ -185,6 +253,7 @@ export function createLifecycle(userOptions = {}) {
     if (rootScope) rootScope.dispose();
     if (bootState) bootState.reset();
     registry.clear();
+    clearReportQueue();
     rootScope = createScope(lc, null);
     if (options.autoBoot && !options.ssr) bootState?.boot();
   }

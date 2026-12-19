@@ -14,7 +14,7 @@ export function waitForUpgrade(tagName, lc) {
     return Promise.resolve();
   }
   const promise = ce.whenDefined(tagName);
-  promise.then(() => lc.run('upgraded', { tagName }));
+  promise.then(() => lc.run('upgraded', { tagName, raw: promise }));
   return promise;
 }
 

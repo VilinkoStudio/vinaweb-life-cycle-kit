@@ -33,6 +33,61 @@ test('sync hook：on mount 后 run 会立即调用并返回结果', () => {
   assert.deepEqual(seen, ['el-1']);
 });
 
+test('hook 上下文提供 AbortSignal，并在执行完成后 abort', () => {
+  const lc = makeLc();
+  let signal = null;
+  lc.on('mount', (ctx) => {
+    signal = ctx.signal;
+  });
+  lc.run('mount', {});
+  assert.ok(signal instanceof AbortSignal);
+  assert.equal(signal.aborted, true);
+  assert.equal(signal.reason, 'complete');
+});
+
+test('hookTimeout 超时后 abort 上下文 signal 并上报错误', async () => {
+  const errors = [];
+  const lc = makeLc({
+    hookTimeout: 20,
+    onError: (err, payload) => errors.push(payload),
+  });
+  lc.defineHook('slowTask', { kind: 'async', timeout: 20 });
+  let signal = null;
+  lc.on('slowTask', async (ctx) => {
+    signal = ctx.signal;
+    await new Promise(() => {});
+  });
+  await lc.run('slowTask', {});
+  assert.ok(signal instanceof AbortSignal);
+  assert.equal(signal.aborted, true);
+  assert.equal(signal.reason, 'timeout');
+  assert.equal(errors.length, 1);
+  assert.equal(errors[0].type, 'slowTask');
+});
+
+test('hook cleanup：正常结束与超时后都会执行 ctx.onCleanup', async () => {
+  const lc = makeLc({ hookTimeout: 20 });
+  const completed = [];
+  lc.on('mount', (ctx) => {
+    ctx.onCleanup(() => {
+      completed.push(ctx.signal.aborted);
+    });
+  });
+  lc.run('mount', {});
+  assert.deepEqual(completed, [true]);
+
+  lc.defineHook('slowCleanup', { kind: 'async', timeout: 20 });
+  let timeoutCleaned = false;
+  lc.on('slowCleanup', async (ctx) => {
+    ctx.onCleanup(() => {
+      timeoutCleaned = true;
+    });
+    await new Promise(() => {});
+  });
+  await lc.run('slowCleanup', {});
+  assert.equal(timeoutCleaned, true);
+});
+
 test('deferred hook：async 函数立即返回，异步部分进入微任务', async () => {
   const lc = makeLc();
   let done = false;
@@ -109,4 +164,17 @@ test('调度器：priority 与注册顺序决定执行顺序', () => {
   const scheduler = createScheduler(registry, { ssr: true, hookTimeout: 100 });
   scheduler.runSync('mount', {});
   assert.deepEqual(order, ['a', 'c', 'b']);
+});
+
+test('onMetric：超时 hook 的 status 为 timeout 而非 complete', async () => {
+  const metrics = [];
+  const lc = makeLc({
+    hookTimeout: 15,
+    onMetric: (metric) => metrics.push(metric),
+  });
+  lc.defineHook('metricTimeout', { kind: 'async', timeout: 15 });
+  lc.on('metricTimeout', () => new Promise(() => {}));
+  await lc.run('metricTimeout', {});
+  assert.equal(metrics.length, 1);
+  assert.equal(metrics[0].status, 'timeout');
 });

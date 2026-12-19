@@ -27,7 +27,10 @@ export function sortHooks(hooks, typeOrDirection = 'down') {
   const owners = new Map();
   for (const hook of list) {
     const ownerId = hook.options?.ownerId;
-    if (ownerId !== undefined && ownerId !== null) owners.set(ownerId, hook);
+    if (ownerId === undefined || ownerId === null) continue;
+    const group = owners.get(ownerId);
+    if (group) group.push(hook);
+    else owners.set(ownerId, [hook]);
   }
 
   const depthCache = new Map();
@@ -35,10 +38,14 @@ export function sortHooks(hooks, typeOrDirection = 'down') {
     if (depthCache.has(hook)) return depthCache.get(hook);
     const parentId = hook.options?.parentId;
     if (parentId === undefined || parentId === null) return 0;
-    const parent = owners.get(parentId);
-    if (!parent || parent === hook || seen.has(parent)) return 0;
+    const parents = owners.get(parentId);
+    if (!parents || !parents.length || seen.has(hook)) return 0;
     seen.add(hook);
-    const depth = depthOf(parent, seen) + 1;
+    let depth = 0;
+    for (const parent of parents) {
+      if (parent === hook) continue;
+      depth = Math.max(depth, depthOf(parent, new Set(seen)) + 1);
+    }
     depthCache.set(hook, depth);
     return depth;
   }
@@ -51,8 +58,8 @@ export function sortHooks(hooks, typeOrDirection = 'down') {
     if (a.depth !== b.depth) {
       return direction === 'up' ? b.depth - a.depth : a.depth - b.depth;
     }
-    const sa = a.hook.seq ?? a.index;
-    const sb = b.hook.seq ?? b.index;
+    const sa = a.hook.seq ?? 0;
+    const sb = b.hook.seq ?? 0;
     return sa - sb;
   });
 

@@ -3,31 +3,65 @@
   "version": "0.1.0",
   "type": "module",
   "description": "现代原生 HTML 生命周期调度库（零运行时依赖）",
+  "license": "MIT",
+  "author": "VinaWeb",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vinaweb/lifecycle-kit.git"
+  },
+  "homepage": "https://github.com/vinaweb/lifecycle-kit#readme",
+  "bugs": {
+    "url": "https://github.com/vinaweb/lifecycle-kit/issues"
+  },
+  "keywords": [
+    "lifecycle",
+    "hooks",
+    "dom",
+    "web-components",
+    "abort-signal",
+    "zero-dependency"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
   "main": "dist/lifecycle-kit.cjs",
   "module": "dist/lifecycle-kit.esm.js",
-  "browser": "dist/lifecycle-kit.iife.js",
+  "browser": "dist/lifecycle-kit.esm.js",
+  "types": "types/index.d.ts",
   "exports": {
     ".": {
+      "types": "./types/index.d.ts",
       "import": "./dist/lifecycle-kit.esm.js",
       "require": "./dist/lifecycle-kit.cjs",
-      "browser": "./dist/lifecycle-kit.iife.js"
+      "browser": "./dist/lifecycle-kit.esm.js",
+      "default": "./dist/lifecycle-kit.esm.js"
     },
-    "./auto.js": "./auto.js"
+    "./auto.js": "./auto.js",
+    "./package.json": "./package.json"
   },
+  "sideEffects": false,
   "files": [
     "dist",
     "src",
-    "auto.js"
+    "types",
+    "examples",
+    "auto.js",
+    "README.md",
+    "docs.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "rollup -c",
-    "test": "node --test test/*.test.js",
-    "dev": "rollup -c -w"
+    "test": "node --test test",
+    "typecheck": "tsc --noEmit types/index.d.ts",
+    "dev": "rollup -c -w",
+    "prepublishOnly": "npm run build && npm run typecheck && npm test"
   },
   "devDependencies": {
     "rollup": "^4.0.0",
-    "@rollup/plugin-node-resolve": "^15.0.0",
+    "@rollup/plugin-node-resolve": "^16.0.0",
     "@rollup/plugin-terser": "^0.4.0",
-    "happy-dom": "^15.0.0"
+    "happy-dom": "^17.0.0",
+    "typescript": "^5.6.0"
   }
 }

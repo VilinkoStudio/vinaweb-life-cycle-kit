@@ -6,6 +6,11 @@ import {
   resetState,
   ElemStatus,
 } from '../runtime/element-state.js';
+import {
+  ELEMENT_ONLY,
+  DEFERRED_PENDING,
+  ON_DEFERRED_SETTLED,
+} from '../core/symbols.js';
 
 function normalizeHooks(hooks) {
   const map = new Map();
@@ -148,12 +153,12 @@ export function createElementManager(lc) {
       ...extraContext,
       el,
       state: mountState,
-      _onDeferredSettled: completeAsync,
+      [ON_DEFERRED_SETTLED]: completeAsync,
     };
     lc._scheduler.run(isRemount ? 'remount' : 'mount', mountContext);
 
     if (transition(el, ElemStatus.ASYNC_PENDING)) {
-      if (!mountContext._deferredPending) {
+      if (!mountContext[DEFERRED_PENDING]) {
         queueMicrotask(completeAsync);
       }
     }
@@ -189,9 +194,24 @@ export function createElementManager(lc) {
     let record = bindings.get(el);
     if (record) {
       const newHooks = normalizeHooks(hooks);
-      if (newHooks.size && record.hookFns.size === 0) {
-        record.hookFns = newHooks;
-        if (record.active) registerRecordHooks(record);
+      let changed = false;
+      for (const [type, fns] of newHooks) {
+        const existing = record.hookFns.get(type);
+        if (existing) {
+          for (const fn of fns) {
+            if (!existing.includes(fn)) {
+              existing.push(fn);
+              changed = true;
+            }
+          }
+        } else {
+          record.hookFns.set(type, fns.slice());
+          changed = true;
+        }
+      }
+      if (changed && record.active) {
+        unregisterRecordHooks(record);
+        registerRecordHooks(record);
       }
       if (!record.scope || record.scope.disposed) {
         ensureScope(record);
@@ -221,7 +241,7 @@ export function createElementManager(lc) {
     ensureObserver();
 
     if (hookFns.has('ready')) {
-      lc.runSync('ready', { el, state: getState(el), _elementOnly: true });
+      lc.runSync('ready', { el, state: getState(el), [ELEMENT_ONLY]: true });
     }
     if (el.isConnected) {
       record.connected = true;

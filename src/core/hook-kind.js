@@ -48,7 +48,7 @@ export const HOOK_KINDS = {
   moduleLoaded: 'async',
   idle: 'sync',
   idleTimeout: 'sync',
-  beforeTransition: 'deferred',
+  beforeTransition: 'async',
   transitionUpdate: 'deferred',
   afterTransition: 'deferred',
 

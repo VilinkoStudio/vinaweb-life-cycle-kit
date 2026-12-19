@@ -17,7 +17,8 @@ export function emitBridgeEvent(lc, type, context) {
         ? window
         : null;
   if (!target || typeof target.dispatchEvent !== 'function') return;
-  const name = `lc:${type}`;
+  const prefix = lc.options?.eventPrefix ?? 'lc:';
+  const name = `${prefix}${type}`;
   try {
     const Ctor = globalThis.CustomEvent;
     let event;
@@ -36,13 +37,4 @@ export function emitBridgeEvent(lc, type, context) {
     target.dispatchEvent(event);
   } catch {
   }
-}
-
-/**
- * 事件桥接占位。
- * @param {object} lc 生命周期实例
- * @returns {void}
- */
-export function bindEvents(lc) {
-  void lc;
 }

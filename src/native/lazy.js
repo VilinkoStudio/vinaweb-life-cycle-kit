@@ -20,7 +20,12 @@ export function bindLazy(root, lc) {
       if (el.tagName !== 'IMG' && el.tagName !== 'IFRAME') return;
       if (e[RESOURCE_EVENT_HANDLED]) return;
       e[RESOURCE_EVENT_HANDLED] = true;
-      lc.run('resourceLoaded', { el, type: el.tagName.toLowerCase() });
+      lc.run('resourceLoaded', {
+        el,
+        type: el.tagName.toLowerCase(),
+        url: el.currentSrc || el.src || '',
+        raw: e,
+      });
     },
     true,
   );
@@ -33,7 +38,7 @@ export function bindLazy(root, lc) {
       (e) => {
         if (e?.[RESOURCE_EVENT_HANDLED]) return;
         if (e) e[RESOURCE_EVENT_HANDLED] = true;
-        lc.run('resourceLoaded', { el, type: el.tagName.toLowerCase() });
+        lc.run('resourceLoaded', { el, type: el.tagName.toLowerCase(), raw: e });
       },
       { once: true },
     );

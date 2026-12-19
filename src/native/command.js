@@ -12,7 +12,8 @@ export function bindCommand(root, lc) {
     root,
     'click',
     (e) => {
-      const btn = e.target?.closest?.('button[command], [command]');
+      // command 属性按 HTML 规范只属于 button；避免误捕获任意 [command] 元素。
+      const btn = e.target?.closest?.('button[command]');
       if (!btn) return;
       const commandFor =
         btn.getAttribute('commandfor') ?? btn.getAttribute('commandFor');
@@ -22,6 +23,7 @@ export function bindCommand(root, lc) {
         command: btn.getAttribute('command'),
         target: commandFor && doc ? doc.getElementById(commandFor) : null,
         event: e,
+        raw: e,
       });
     },
     true,

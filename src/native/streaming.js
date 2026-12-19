@@ -13,10 +13,10 @@ export function bindStreaming(root, lc) {
       mutation.addedNodes.forEach((node) => {
         if (node.nodeType !== 1) return;
         if (node.hasAttribute?.('data-patch')) {
-          lc.run('patchApplied', { el: node });
+          lc.run('patchApplied', { el: node, raw: mutation });
         }
         node.querySelectorAll?.('[data-patch]').forEach((el) => {
-          lc.run('patchApplied', { el });
+          lc.run('patchApplied', { el, raw: mutation });
         });
       });
     }

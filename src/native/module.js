@@ -12,7 +12,9 @@ export function preloadModule(url, lc) {
   link.rel = 'modulepreload';
   link.href = url;
   const scope = lc.scope();
-  scope.addEventListener(link, 'load', () => lc.run('moduleLoaded', { url }));
+  scope.addEventListener(link, 'load', (e) =>
+    lc.run('moduleLoaded', { url, raw: e }),
+  );
   document.head.appendChild(link);
   scope.onCleanup(() => link.remove?.());
   return link;
@@ -26,7 +28,7 @@ export function preloadModule(url, lc) {
  */
 export function importModule(url, lc) {
   return import(/* @vite-ignore */ url).then((module) => {
-    lc.run('moduleLoaded', { url, module });
+    lc.run('moduleLoaded', { url, module, raw: module });
     return module;
   });
 }

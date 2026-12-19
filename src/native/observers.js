@@ -10,7 +10,7 @@ export function observeResize(el, lc) {
   if (typeof ResizeObserver === 'undefined') return null;
   const scope = lc.scopeOf(el) ?? lc.scope();
   const ro = new ResizeObserver((entries) => {
-    lc.run('resized', { el, entries });
+    lc.run('resized', { el, entries, raw: ro });
   });
   ro.observe(el);
   scope.onCleanup(() => ro.disconnect());
@@ -28,7 +28,7 @@ export function observeIntersection(el, lc, options) {
   if (typeof IntersectionObserver === 'undefined') return null;
   const scope = lc.scopeOf(el) ?? lc.scope();
   const io = new IntersectionObserver((entries) => {
-    lc.run('intersected', { el, entries });
+    lc.run('intersected', { el, entries, raw: io });
   }, options);
   io.observe(el);
   scope.onCleanup(() => io.disconnect());

@@ -1,5 +1,7 @@
 // 职责：无障碍辅助
 
+const inertOwners = new WeakMap();
+
 /**
  * 设置背景 inert。
  * @param {Element} topEl top-layer 元素
@@ -11,8 +13,8 @@ export function applyInertBackground(topEl, lc) {
   [...document.body.children].forEach((el) => {
     if (el === topEl || el.hasAttribute('inert')) return;
     el.setAttribute('inert', '');
-    el._lcInertBy = topEl;
-    lc.run('inertApplied', { el, by: topEl });
+    inertOwners.set(el, topEl);
+    lc.run('inertApplied', { el, by: topEl, raw: topEl });
   });
 }
 
@@ -25,10 +27,10 @@ export function applyInertBackground(topEl, lc) {
 export function removeInertBackground(topEl, lc) {
   if (typeof document === 'undefined') return;
   document.querySelectorAll('[inert]').forEach((el) => {
-    if (el._lcInertBy !== topEl) return;
+    if (inertOwners.get(el) !== topEl) return;
     el.removeAttribute('inert');
-    delete el._lcInertBy;
-    lc.run('inertRemoved', { el, by: topEl });
+    inertOwners.delete(el);
+    lc.run('inertRemoved', { el, by: topEl, raw: topEl });
   });
 }
 
@@ -45,7 +47,7 @@ export function bindFocus(lc) {
     document,
     'focusin',
     (e) => {
-      lc.run('focusIn', { el: e.target });
+      lc.run('focusIn', { el: e.target, raw: e });
     },
     true,
   );
@@ -54,7 +56,7 @@ export function bindFocus(lc) {
     document,
     'focusout',
     (e) => {
-      lc.run('focusOut', { el: e.target, related: e.relatedTarget });
+      lc.run('focusOut', { el: e.target, related: e.relatedTarget, raw: e });
     },
     true,
   );
@@ -68,7 +70,7 @@ export function bindFocus(lc) {
           ? node
           : node.querySelector?.('[autofocus]');
         if (auto) {
-          queueMicrotask(() => lc.run('autoFocused', { el: auto }));
+          queueMicrotask(() => lc.run('autoFocused', { el: auto, raw: auto }));
         }
       });
     }

@@ -34,6 +34,7 @@ export function bindResources(root, lc) {
         el,
         type: el.tagName.toLowerCase(),
         url: el.currentSrc || el.src || el.href || '',
+        raw: e,
       });
     },
     true,
@@ -41,11 +42,13 @@ export function bindResources(root, lc) {
 
   if (typeof window !== 'undefined') {
     scope.addEventListener(window, 'load', (e) => {
-      lc.run('resourcesLoaded', { event: e });
+      lc.run('resourcesLoaded', { event: e, raw: e });
     });
   }
 
   if (typeof document !== 'undefined' && document.readyState === 'complete') {
-    queueMicrotask(() => lc.run('resourcesLoaded', { readyState: document.readyState }));
+    queueMicrotask(() =>
+      lc.run('resourcesLoaded', { readyState: document.readyState, raw: document }),
+    );
   }
 }
