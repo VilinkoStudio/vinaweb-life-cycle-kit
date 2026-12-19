@@ -111,7 +111,7 @@ LC.on ('visibilityChange', (hidden) = >
 
 'createLifecycle (options)' supports the following configurations:
 
-|option|stypes| default values|description|
+|option|types| default values|description|
 |---|---|---|---|
 | `debug` | `boolean` | `false` | output debugging logs and print the time consumption statistics in a table|
 |'ssr' |'boolean' | Auto-detect |'true' when there is no'window'/'document' |
