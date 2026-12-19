@@ -1,4 +1,4 @@
-# vinaweb-life-cycle-kit
+# VinaWeb Life Cycle Kit
 A front-end web page lifecycle scheduling library with zero runtime dependencies.    
 The unified `hook` model handles page lifecycle, element lifecycle, and browser native capabilities, providing controllable scheduling order, error isolation, time consumption statistics, and side effect cleanup mechanisms.
 
