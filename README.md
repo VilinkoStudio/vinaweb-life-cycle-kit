@@ -2,6 +2,11 @@
 A front-end web page lifecycle scheduling library with zero runtime dependencies.    
 The unified `hook` model handles page lifecycle, element lifecycle, and browser native capabilities, providing controllable scheduling order, error isolation, time consumption statistics, and side effect cleanup mechanisms.
 
+> [!CAUTION]
+> 早期开发阶段请勿用于生产环境。
+> 
+> Do not use in production environments during the early development phase.
+
 ## 1. Main Capabilities:
 - Page readiness, resource loading, page visibility, leave confirmation, and unload handling.
 - Element mounting, updating, unmounting, and remounting.
