@@ -1,0 +1,33 @@
+{
+  "name": "lifecycle-kit",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "现代原生 HTML 生命周期调度库（零运行时依赖）",
+  "main": "dist/lifecycle-kit.cjs",
+  "module": "dist/lifecycle-kit.esm.js",
+  "browser": "dist/lifecycle-kit.iife.js",
+  "exports": {
+    ".": {
+      "import": "./dist/lifecycle-kit.esm.js",
+      "require": "./dist/lifecycle-kit.cjs",
+      "browser": "./dist/lifecycle-kit.iife.js"
+    },
+    "./auto.js": "./auto.js"
+  },
+  "files": [
+    "dist",
+    "src",
+    "auto.js"
+  ],
+  "scripts": {
+    "build": "rollup -c",
+    "test": "node --test test/*.test.js",
+    "dev": "rollup -c -w"
+  },
+  "devDependencies": {
+    "rollup": "^4.0.0",
+    "@rollup/plugin-node-resolve": "^15.0.0",
+    "@rollup/plugin-terser": "^0.4.0",
+    "happy-dom": "^15.0.0"
+  }
+}
