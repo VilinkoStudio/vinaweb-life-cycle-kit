@@ -1,23 +1,24 @@
 # VinaWeb Life Cycle Kit
-A front-end web page lifecycle scheduling library with zero runtime dependencies.    
-The unified `hook` model handles page lifecycle, element lifecycle, and browser native capabilities, providing controllable scheduling order, error isolation, time consumption statistics, and side effect cleanup mechanisms.
+A front-end page lifecycle scheduling library with zero runtime dependencies.  
+The unified `hook` model covers page lifecycle, element lifecycle, and native browser capabilities, providing controllable scheduling order, error isolation, timing statistics, and side-effect cleanup mechanisms.
 
 > [!CAUTION]
 > 早期开发阶段请勿用于生产环境。
-> 
-> Do not use in production environments during the early development phase.
+>
+> Do not use in production during early development.
 
-## 1. Main Capabilities:
-- Page readiness, resource loading, page visibility, leave confirmation, and unload handling.
+## 1. Key Capabilities
+- Page readiness, resource loading, page visibility, page-leave confirmation, and unload handling.
 - Element mounting, updating, unmounting, and remounting.
-- Popover API, `<dialog>`, `command` attribute, View Transitions.
-- `scheduler.postTask`, `requestIdleCallback`, `content-visibility`. - `ResizeObserver`, `IntersectionObserver`, and custom element upgrades.
-- Trusted Types for secure writing.
+- Popover API, `<dialog>`, `command` attribute, and View Transitions.
+- `scheduler.postTask`, `requestIdleCallback`, and `content-visibility`.
+- `ResizeObserver`, `IntersectionObserver`, and custom element upgrades.
+- Trusted Types for safe DOM writing.
 - SSR environment support.
 - Cross-framework `mount / update / unmount` contract.
 
 ## 2. Installation and Build
-The project has no third-party dependencies during runtime; all dependencies are solely for building and testing purposes.
+The project has no third-party runtime dependencies; all dependencies are only for building and testing purposes.
 
 ```bash
 npm install
@@ -26,100 +27,100 @@ npm test
 npm run dev
 ```
 
-The construction produces three products:
+The build produces three artifacts:
 
 | File | Format | Description |
 |---|---|---|
-| `dist/lifecycle-kit.esm.js` | ESM | Modern Packers and Native Modules |
-| Use of | `dist/lifecycle-kit.cjs` | CommonJS | Node or old tool chain |
-| `dist/lifecycle-kit.iife.js` | IIFE | browser'<script>' directly imported, compressed output |
+| `dist/lifecycle-kit.esm.js` | ESM | Modern bundlers and native ES modules |
+| `dist/lifecycle-kit.cjs` | CommonJS | Node or legacy toolchains |
+| `dist/lifecycle-kit.iife.js` | IIFE | Direct `<script>` import in browsers, minified output |
 
-The'exports' in'package.json' points to the'dist' directory, so you need to perform a build before using the package entry.
+The `exports` field in `package.json` points to the `dist` directory, so you need to build before using the package entry.
 
-## 3. Quick start
+## 3. Quick Start
 
-### 3.1 No need to build: Using auto.js
+### 3.1 No build required: Using auto.js
 
 ```html
 <script src="auto.js"></script>
 <script>
-LC.on ('mount', () = >
-console.log ('mounted', el);
-  });
+LC.on('mount', (el) => {
+  console.log('mounted', el);
+});
 
-LC.on ('popoverOpen', (el) = >
-console.log ('popover opened', el.id);
-  });
+LC.on('popoverOpen', (el) => {
+  console.log('popover opened', el.id);
+});
 </script>
 
 <div data-lc-mount="initCard">...</div>
 <div popover id="menu">...</div>
 ```
 
-'auto.js' is a classic script that contains the full implementation and automatically completes initialization, and does not depend on the npm build product. After being introduced, it will register `window.LC` and `window.LifecycleKit`, and automatically initiate declarative binding and native capabilities.
+`auto.js` is a classic script that contains the full implementation and performs initialization automatically. It does not depend on the npm build output. Once loaded, it registers `window.LC` and `window.LifecycleKit`, and automatically initializes declarative bindings and native capabilities.
 
-### 3.2 Building products with browsers
+### 3.2 Using the build output in the browser
 
 ```html
 <script src="dist/lifecycle-kit.iife.js"></script>
 <script>
-LC.on ('mount', () = >
-console.log ('mounted', el);
-  });
+LC.on('mount', (el) => {
+  console.log('mounted', el);
+});
 
-LC.on ('popoverOpen', (el) = >
-console.log ('popover opened', el.id);
-  });
+LC.on('popoverOpen', (el) => {
+  console.log('popover opened', el.id);
+});
 </script>
 
 <div data-lc-mount="initCard">...</div>
 <div popover id="menu">...</div>
 ```
 
-The IIFE entry will register'window.LC' and'window.LifecycleKit' in the browser, both pointing to the same life cycle instance.
+The IIFE entry registers `window.LC` and `window.LifecycleKit` in the browser, both referencing the same lifecycle instance.
 
-### 3.3 Use of ESM
+### 3.3 Using ESM
 
 ```js
-import from'lifecycle-kit';
+import { createLifecycle } from 'lifecycle-kit';
 
 const lc = createLifecycle({
   debug: false,
   autoBoot: true,
   hookTimeout: 3000,
   onError(err, payload) {
-console.error ('[lifecycle]', payload.type, err);
+    console.error('[lifecycle]', payload.type, err);
   },
 });
 
-lc.on ('mount', (ctx) = > {
-console.log ('mounted', ctx.el);
+lc.on('mount', (ctx) => {
+  console.log('mounted', ctx.el);
 });
 ```
 
 You can also directly use the default exported singleton:
 
 ```js
-import LC from'lifecycle-kit';
+import LC from 'lifecycle-kit';
 
-LC.on ('visibilityChange', (hidden) = >
+LC.on('visibilityChange', (hidden) => {
   console.log(hidden ? 'hidden' : 'visible');
-})
+});
 ```
 
-## 4. Configuration items
+## 4. Configuration Options
 
-'createLifecycle (options)' supports the following configurations:
+`createLifecycle(options)` supports the following options:
 
-|option|types| default values|description|
+| Option | Type | Default | Description |
 |---|---|---|---|
-| `debug` | `boolean` | `false` | output debugging logs and print the time consumption statistics in a table|
-|'ssr' |'boolean' | Auto-detect |'true' when there is no'window'/'document' |
-After the | `autoBoot` | `boolean` | `true` | is created, the native capabilities are automatically bound and declarative binding is started|
-| `hookTimeout` | `number` | `3000` | uniform timeout period of the asynchronous hook, in milliseconds|
-| `domEvents` | `boolean` | `true` | Whether to send'lc: *'CustomEvent |
-|'onError' | '(err, payload) => void' |--| Error callback|
-|'onMetric' | '(metric) => void' |--|Callback of hook time consumption statistics |
-|'logger' | '(event) => void' |--|customized log function|
+| `debug` | `boolean` | `false` | Output debug logs and print timing statistics in a table |
+| `ssr` | `boolean` | Auto-detected | `true` when `window`/`document` is unavailable |
+| `autoBoot` | `boolean` | `true` | Automatically bind native capabilities and start declarative bindings after creation |
+| `hookTimeout` | `number` | `3000` | Unified timeout for async hooks, in milliseconds |
+| `domEvents` | `boolean` | `true` | Whether to dispatch `lc:*` CustomEvents |
+| `onError` | `(err, payload) => void` | — | Error callback |
+| `onMetric` | `(metric) => void` | — | Callback for hook timing statistics |
+| `logger` | `(event) => void` | — | Custom logging function |
 
-The 'payload' of 'onError' contains 'type','hookId','element','meta','fatal', and 'error'. `onMetric` receives `{ type, hookId, cost, start, end }`.
+The `payload` of `onError` contains `type`, `hookId`, `element`, `meta`, `fatal`, and `error`. `onMetric` receives `{ type, hookId, cost, start, end }`.
