@@ -1,953 +1,829 @@
-# lifecycle-kit
+# lifecycle-kit 使用文档
 
-> 现代原生 HTML 生命周期调度库
->
-> 本文档既是对人类的说明，也是**给 AI Agent 的执行规范**。按本文档逐模块实现即可产出完整可用的库。
+仓库名 `vinaweb-life-cycle-kit`，npm 包名 `lifecycle-kit`。这是一个零运行时依赖的浏览器生命周期调度库，用统一的 hook 模型处理页面生命周期、元素生命周期和原生能力桥接，并提供调度顺序、错误隔离、耗时统计和副作用清理。
 
----
+[English](README.en.md)
 
-## 0. 给 AI Agent 的执行须知
+ESM 示例使用本地构建产物，先执行 `npm run build`。包发布到 npm 后，可将导入路径改为 `lifecycle-kit`。
 
-- **本 README 是唯一的实现契约**。所有函数签名、导出名、钩子类型必须与本文档完全一致，不要自行改名。
-- **按第 5 节的实现路线图顺序施工**。每个阶段产出的模块必须能独立通过该阶段列出的验收点，再进入下一阶段。
-- **严禁违反第 2 节的"硬约束"**。这些约束是库的立身之本，违反任何一条都会让库失去意义。
-- 遇到文档未覆盖的细节，**优先生成最小可工作的实现 + `TODO` 注释**，不要自行发明新的抽象。
-- 所有模块使用 **ESM**（`import`/`export`）；打包产物由第 6 节的构建配置生成，源码不写打包逻辑。
-- 每个模块顶部必须有一行注释说明"职责"，不超过 20 字。
+## 1. 设计结构
 
----
+库按职责分为四层：
 
-## 1. 项目概述
+- hook：只承载业务逻辑，不参与调度。
+- scheduler：处理 `sync`、`deferred`、`async` 三种执行模式。
+- Scope：托管定时器、事件监听、请求和观察器，统一清理。
+- 桥接层：把原生能力转成 hook，不接管浏览器自身的状态管理。
 
-`lifecycle-kit` 是一个零依赖的生命周期调度库，覆盖三大场景：
+覆盖范围：
 
-1. **经典生命周期**：文档就绪、资源加载、页面可见性、卸载前确认、元素创建/挂载/卸载。
-2. **现代原生 HTML 能力**：Popover API、`<dialog>` + Top-layer、`command` 属性、View Transitions、`scheduler.postTask`、`content-visibility`、`customElements.whenDefined`、`inert`、Trusted Types。
-3. **跨框架契约**：提供 `mount / update / unmount` 最小契约，Vue/React 适配器基于它实现。
+- 页面就绪、资源加载、页面可见性、离开确认、页面卸载。
+- 元素挂载、更新、卸载与重挂载。
+- Popover API、`<dialog>`、`command` 属性、View Transitions。
+- `scheduler.postTask`、`requestIdleCallback`、`content-visibility`。
+- `ResizeObserver`、`IntersectionObserver`、自定义元素升级、Trusted Types。
+- SSR 环境，以及跨框架的 `mount / update / unmount` 契约。
 
-**核心设计哲学**：**hook 只做业务，scheduler 管调度，scope 管清理，adapter 管平台**。库**不自管状态机**——浏览器原生能力的状态机由浏览器管，库只做事件桥接。
+## 2. 安装与构建
 
----
+运行时没有第三方依赖，devDependencies 仅用于构建和测试。
 
-## 2. 硬约束（违反任何一条 = 实现错误）
+```bash
+npm install
+npm run build
+npm test
+npm run typecheck
+```
 
-| # | 约束 | 说明 |
+构建输出：
+
+| 文件 | 格式 | 用途 |
 |---|---|---|
-| C1 | **Hook 必须分三态** | `sync`（同步执行）、`deferred`（同步触发+微任务执行异步部分）、`async`（返回 Promise）。每个 hook 类型必须声明 kind，见 §4.2。 |
-| C2 | **同步钩子绝不 await** | `popoverOpen/dialogClose/visibilityChange/attributeChanged/focusIn/beforeLeave/pageUnload` 等必须同步完成。调度器对 async 函数必须 `warn` + 跳过。 |
-| C3 | **`deferred` 是默认 kind** | `connectedCallback` 不能 await。`mount/create/unmount/remount` 默认 `deferred`：同步钩子立刻执行，async 钩子进 `queueMicrotask`，事件回调栈立即返回。 |
-| C4 | **元素状态机必须存在** | 每个元素有 `status: idle → sync_done → async_pending → ready → unmounted`，用于防止 `mount` 重复触发、`remount` 误触发、async 钩子结果污染已卸载元素。 |
-| C5 | **`disconnectedCallback` 必须 `scope.dispose()`** | 所有 timer/listener/fetch/observer 挂在 scope 上，dispose 一次性清理。**禁止手写 `removeEventListener`**，统一用 `AbortController.signal`。 |
-| C6 | **async 钩子必须检查 `ctx.state.cancelled`** | `disconnectedCallback` 里设 `cancelled = true`，async 钩子在 await 之后检查此标志丢弃过期结果。 |
-| C7 | **`beforeunload` 必须同步返回值** | 只有返回非空字符串才阻止离开。async hook 在此 hook 中**一律 warn 跳过**。`pagehide` 作为兜底同步清理。 |
-| C8 | **观察器必须在 unmount 时 disconnect** | `MutationObserver` / `ResizeObserver` / `IntersectionObserver` 必须挂在 `scope.onCleanup()` 上。 |
-| C9 | **DOM 写入必须走 Trusted Types 策略** | 库不暴露 `innerHTML`。用户通过 `lc.safeHTML()` / `lc.safeSetAttribute()` 写 DOM。 |
-| C10 | **库不自管状态机** | `command` 按钮控制 dialog/popover 的开关由浏览器完成；库只监听 `toggle`/`close`/`cancel` 等事件并转换为 hook 调用。 |
-| C11 | **`toggle` 事件用捕获阶段监听** | `toggle` 事件不冒泡，必须 `addEventListener('toggle', fn, true)` 或在每个元素上单独挂。 |
-| C12 | **`inert` 施加在 top-layer 元素的兄弟上** | 不是施加在 top-layer 元素自身上——top-layer 元素是 body 直接子元素，正常流内容是其兄弟。 |
-| C13 | **cleanup 单个抛错不影响后续** | 每个 cleanup 独立 `try/catch`，错误走 `handleError` 上报。 |
-| C14 | **`once` 用 `WeakMap` 存标记** | 不要挂在元素属性上（会被外部覆盖）。`WeakMap<Element, Set<hookId>>` 随元素回收自动失效。 |
-| C15 | **SSR 时 `ready` 立即执行** | 服务端没有 DOM，`ready` 不能跳过，必须立即执行等价逻辑。所有 DOM 相关钩子在 SSR 时注册为 no-op + warn。 |
+| `dist/lifecycle-kit.esm.js` | ESM | 打包器与原生 ES 模块 |
+| `dist/lifecycle-kit.cjs` | CommonJS | Node 或旧工具链 |
+| `dist/lifecycle-kit.iife.js` | IIFE | 浏览器 `<script>`，压缩输出 |
+| `auto.js` | IIFE | 浏览器 `<script>`，未压缩，仓库内已附带 |
 
----
+前三个文件由 `src/index.js` 构建；`auto.js` 和 IIFE 产物由 `src/auto-entry.js` 构建。`package.json` 的 `exports` 指向 `dist/`，使用包入口前需要执行构建。修改 `src/` 后重新运行 `npm run build`，不要手工编辑 `auto.js`。
 
-## 3. 目录结构
+## 3. 快速开始
 
-```
-lifecycle-kit/
-├── package.json
-├── LICENSE
-├── CHANGELOG.md
-├── rollup.config.js
-├── auto.js                         # 构建产物（由 src/ 生成，勿手工编辑）
-├── src/
-│   ├── index.js                    # 纯 ESM/CJS 入口，无副作用、不自动 boot
-│   ├── auto-entry.js               # IIFE / auto.js 专用自动安装入口
-│   ├── lifecycle.js                # createLifecycle 工厂与默认单例
-│   ├── api/
-│   │   ├── global.js               # window.LC / window.LifecycleKit（IIFE 用）
-│   │   ├── declarative.js          # data-lc-* 声明式属性解析
-│   │   ├── events.js               # CustomEvent 桥接（lc:* 事件）
-│   │   └── boot.js                 # 自动 boot + MutationObserver 动态绑定
-│   ├── core/
-│   │   ├── scheduler.js            # 调度器：三态执行、排序、错误、打点
-│   │   ├── hook-registry.js        # 钩子表：type -> List<hook>
-│   │   ├── hook-kind.js            # hook 类型 -> kind 映射表
-│   │   ├── order.js                # 优先级 + 父子方向排序
-│   │   ├── once.js                 # 只执行一次标记（WeakMap）
-│   │   ├── errors.js               # 错误捕获与上报
-│   │   ├── metrics.js              # 耗时打点（含 status）
-│   │   ├── symbols.js              # 内部 Symbol 约定
-│   │   └── logger.js               # 调试日志
-│   ├── scope/
-│   │   ├── scope.js                # 副作用作用域（核心）
-│   │   ├── timers.js               # setTimeout/setInterval 托管
-│   │   ├── listeners.js            # addEventListener 托管
-│   │   └── requests.js             # fetch + AbortController 托管
-│   ├── runtime/
-│   │   ├── element-state.js        # 元素状态机
-│   │   ├── async-hook.js           # withTimeout / runSeries / runParallel
-│   │   ├── ssr.js                  # SSR 支持
-│   │   └── contract.js             # mount/update/unmount 契约
-│   ├── dom/
-│   │   ├── ready.js                # 文档就绪
-│   │   ├── resources.js            # 资源加载完成
-│   │   ├── visibility.js           # Page Visibility
-│   │   ├── unload.js               # beforeunload + pagehide 双兜底
-│   │   ├── element.js              # 元素创建/挂载/卸载
-│   │   └── upgrade.js              # 自定义元素升级
-│   └── native/
-│       ├── popover.js              # Popover API
-│       ├── dialog.js               # <dialog> + Top-layer
-│       ├── command.js              # command 属性
-│       ├── idle.js                 # requestIdleCallback
-│       ├── posttask.js             # scheduler.postTask
-│       ├── view-transition.js      # View Transitions API
-│       ├── streaming.js            # 声明式局部更新
-│       ├── content-vis.js          # content-visibility
-│       ├── attr-proxy.js           # 非字符串属性代理
-│       ├── observers.js            # Resize/Intersection 统一托管
-│       ├── trusted-types.js        # Trusted Types 安全封装
-│       ├── lazy.js                 # loading="lazy" 资源
-│       ├── picture.js              # <picture> + srcset
-│       ├── module.js               # modulepreload + 动态 import
-│       ├── a11y.js                 # inert + 焦点管理（WeakMap 归属）
-│       ├── visibility.js           # dom/visibility.js 的 re-export
-│       ├── unload.js               # dom/unload.js 的 re-export
-│       └── upgrade.js              # dom/upgrade.js 的 re-export
-├── types/
-│   └── index.d.ts                  # TypeScript 类型声明
-├── .github/workflows/ci.yml
-├── CONTRIBUTING.md
-└── SECURITY.md
-```
-
----
-
-## 4. 接口规格
-
-### 4.1 主入口 `src/index.js`
-
-```js
-export { createLifecycle, VERSION } from './lifecycle.js';
-export { default } from './lifecycle.js';   // 默认导出单例
-export { installGlobal, autoInstall } from './api/global.js'; // 显式全局安装
-```
-
-**导入该入口不产生任何副作用**：不会挂载 `window.LC`，也不会自动 `boot`。
-需要全局单例时显式调用 `installGlobal()` / `autoInstall()`；IIFE / `auto.js`
-由 `src/auto-entry.js` 自动完成安装。
-
-**`createLifecycle(options)` 返回的实例必须暴露以下 API**：
-
-```js
-interface Lifecycle {
-  // ---- 注册 ----
-  on(type, fn, options?): () => void;        // 返回卸载函数
-  once(type, fn, options?): () => void;
-  register(hooksMap, options?): void;        // { ready: [fn1, fn2], mount: fn }
-  namespace(name, hooks): void;              // 注册到 window[name]，供 data-lc-* 引用
-  defineHook(type, { kind, timeout, sync }): void;  // 用户自定义 hook 类型
-
-  // ---- 元素级 ----
-  element(el, hooks, options?): Scope;       // 绑定元素生命周期，返回 scope
-  scopeOf(el): Scope | null;
-  props(el): Proxy;                          // 非字符串属性代理
-
-  // ---- Scope ----
-  scope(parent?): Scope;
-
-  // ---- 契约 ----
-  mount(el, props?): Promise<void>;
-  update(el, prevProps, nextProps): Promise<void>;
-  unmount(el): Promise<void>;
-
-  // ---- 手动触发 ----
-  run(type, context): any;
-  runSync(type, context): any;
-  simulate(type, context): any;
-
-  // ---- 过渡 ----
-  viewTransition(updateFn): Promise;
-
-  // ---- 安全 ----
-  safeHTML(scope, el, html, callOptions?): void;          // clearOnDispose:false 保留内容
-  safeSetAttribute(scope, el, name, value, callOptions?): void;
-
-  // ---- 生命周期 ----
-  boot(root?): void;
-  reset(): void;
-
-  // ---- 内部访问（供模块使用）----
-  _registry: Registry;
-  _scheduler: Scheduler;
-  options: Options;
-}
-
-interface Options {
-  debug?: boolean;           // 默认 false
-  ssr?: boolean;             // 自动检测 typeof window === 'undefined'
-  autoBoot?: boolean;        // 默认 true
-  hookTimeout?: number;      // 默认 3000
-  domEvents?: boolean;       // 默认 true，是否 emit lc:* CustomEvent
-  onError?: (err, ctx) => void;
-  onMetric?: (metric) => void;
-  logger?: (event) => void;  // 自定义日志函数
-}
-```
-
-### 4.2 Hook 类型与 kind 映射表 `src/core/hook-kind.js`
-
-**必须精确包含以下映射**（`?? 'sync'` 作为兜底）：
-
-```js
-export const HOOK_KINDS = {
-  // ---- 严格同步（原生事件回调栈内）----
-  ready: 'sync',
-  resourcesLoaded: 'async',
-  visibilityChange: 'sync',
-  pageHide: 'sync',
-  pageRestore: 'sync',
-  beforeLeave: 'sync',
-  pageUnload: 'sync',
-
-  popoverOpen: 'sync',
-  popoverClose: 'sync',
-  dialogOpen: 'sync',
-  dialogClose: 'sync',
-  dialogCancel: 'sync',
-  dialogBackdropClick: 'sync',
-  topLayerChange: 'sync',
-  command: 'sync',
-
-  attributeChanged: 'sync',
-  propChanged: 'sync',
-  focusIn: 'sync',
-  focusOut: 'sync',
-  autoFocused: 'sync',
-  inertApplied: 'sync',
-  inertRemoved: 'sync',
-  mediaChanged: 'sync',
-
-  resized: 'sync',
-  intersected: 'sync',
-  contentRender: 'sync',
-  contentUnrender: 'sync',
-  patchApplied: 'sync',
-
-  // ---- deferred（同步触发 + 微任务执行异步部分）----
-  create: 'deferred',
-  mount: 'deferred',
-  remount: 'deferred',
-  unmount: 'deferred',
-  update: 'deferred',
-  upgraded: 'deferred',
-
-  // ---- async（返回 Promise）----
-  resourceLoaded: 'async',
-  moduleLoaded: 'async',
-  idle: 'sync',
-  idleTimeout: 'sync',
-  beforeTransition: 'deferred',
-  transitionUpdate: 'deferred',
-  afterTransition: 'deferred',
-
-  taskUserBlocking: 'async',
-  taskUserVisible: 'async',
-  taskBackground: 'async',
-};
-```
-
-### 4.3 Scope API `src/scope/scope.js`
-
-```js
-interface Scope {
-  readonly signal: AbortSignal;
-  readonly disposed: boolean;
-
-  onCleanup(fn): () => void;
-  setTimeout(fn, ms): number;
-  setInterval(fn, ms): number;
-  addEventListener(target, type, fn, options?): void;
-  fetch(url, options?): Promise<Response>;
-  requestIdleCallback(fn, options?): number;
-  postTask(fn, priority): Promise;
-
-  createChild(): Scope;
-  dispose(): void;
-}
-```
-
-**关键实现约束**：
-
-- 内部维护 `cleanups: Function[]`、`children: Scope[]`、`controller: AbortController`、`disposed: boolean`。
-- `addEventListener` 必须用 `{ ...options, signal: controller.signal }`，不手动 remove。
-- `fetch` 必须 `{ ...options, signal: controller.signal }`。
-- `dispose()` 顺序：**先 `children.forEach(c => c.dispose())`，再 `controller.abort()`，最后 `cleanups.reverse().forEach(fn => try { fn() } catch(e) { handleError(e) })`**。
-- 幂等：`disposed` 为 true 直接 return。
-- `createChild()` 必须把 child 加入 `children` 数组。
-
-### 4.4 元素状态机 `src/runtime/element-state.js`
-
-```js
-export const ElemStatus = {
-  IDLE: 'idle',
-  SYNC_DONE: 'sync_done',
-  ASYNC_PENDING: 'async_pending',
-  READY: 'ready',
-  ERROR: 'error',
-  UNMOUNTED: 'unmounted',
-};
-
-export function getState(el): { status, cancelled, asyncPromise? };
-export function transition(el, next): boolean;
-export function resetState(el): void;
-```
-
-**状态流转规则**（`transition` 必须校验）：
-
-- `IDLE → SYNC_DONE`：首次 mount 同步钩子执行完。
-- `SYNC_DONE → ASYNC_PENDING`：deferred 异步钩子开始。
-- `ASYNC_PENDING → READY`：所有异步钩子完成且 `cancelled !== true`。
-- `* → UNMOUNTED`：`disconnectedCallback`。
-- `UNMOUNTED → IDLE → SYNC_DONE`：再次 connected（触发 remount）。
-- `READY` 状态下再次 connected **必须**触发 `remount`，不能触发 `mount`。
-- `ASYNC_PENDING → READY` 时若 `cancelled === true`，**丢弃结果不转 READY**。
-
-### 4.5 调度器 `src/core/scheduler.js`
-
-```js
-export function createScheduler(registry, options) {
-  return {
-    run(type, context),       // 按 kind 执行
-    runSync(type, context),   // 强制同步，async hook 跳过
-    sortHooks(type),          // 排序
-  };
-}
-```
-
-**`run(type, context)` 必须按 kind 分三条路径**：
-
-**`sync` 路径**：
-```
-hooks = sortHooks(type)
-for each hook:
-  if isAsyncFunction(hook.fn): warn(); continue
-  try { result = hook.fn(context) } catch(e) { handleError(e, ctx) }
-  emitMetric({ type, hookId, cost })
-  emitBridgeEvent(type, context)   // → lc:* CustomEvent
-return results
-```
-
-**`deferred` 路径**：
-```
-hooks = sortHooks(type)
-tail = []
-for each hook:
-  try:
-    r = hook.fn(context)
-    if isPromise(r): tail.push(r)
-    else results.push(r)
-  catch(e): handleError
-if tail.length:
-  queueMicrotask(() => Promise.allSettled(tail).then(report errors))
-return results
-```
-
-**`async` 路径**：`return runSeries(hooks, context)`（返回 Promise）。
-
-**排序规则**（`sortHooks`）：
-1. `priority` 升序（默认 100）
-2. 父子深度（direction 由 hook 类型决定：`create/mount` 用 `down`，`unmount` 用 `up`）
-3. 注册顺序（稳定）
-
-**父子关系**通过 `hook.options.ownerId` 与 `hook.options.parentId` 维护，不用 DOM 结构推断（跨框架）。
-
-### 4.6 错误与打点
-
-**`core/errors.js`**：
-```js
-export function handleError(err, ctx): void;
-// ctx: { type, hookId?, element?, meta?, fatal? }
-// 必须调用 options.onError(err, payload)
-// 必须写入 reportQueue
-// fatal: true 时重新抛出
-```
-
-**`core/metrics.js`**：
-```js
-export function emitMetric({ type, hookId, cost, start, end }): void;
-// 调用 options.onMetric(metric)
-// debug 模式下 console.table
-```
-
-### 4.7 声明式属性表 `src/api/declarative.js`
-
-**必须支持以下属性**：
-
-| 属性 | 映射 hook | 值解析 |
-|---|---|---|
-| `data-lc-ready` | `ready` | `window[fnName]` |
-| `data-lc-mount` | `mount` | 同上 |
-| `data-lc-unmount` | `unmount` | 同上 |
-| `data-lc-popover` | `popoverOpen` + `popoverClose` | 对象（含两个函数） |
-| `data-lc-dialog` | `dialogOpen` + `dialogClose` + `dialogCancel` | 对象 |
-| `data-lc-command` | `command` | 函数 |
-| `data-lc-lazy` | `resourceLoaded` | 函数 |
-| `data-lc-visibility` | `visibilityChange` | 函数 |
-| `data-lc-before-leave` | `beforeLeave` | 函数 |
-| `data-lc-once` | — | `"true"` → 该元素所有 hook 加 `once: true` |
-| `data-lc-priority` | — | 数字，默认 100 |
-
-**`resolveRef(name)` 必须支持点路径**：`"user.initCard"` → `window.user.initCard`。
-
-### 4.8 原生能力模块规格
-
-以下每个 `native/*.js` 模块必须导出 `bind<Name>(root, lc)` 函数，并满足其"实现要点"。
-
-#### `native/popover.js`
-```js
-export function bindPopover(root, lc) {
-  // 捕获阶段监听 toggle（关键：toggle 不冒泡）
-  root.addEventListener('toggle', (e) => {
-    if (!e.target.hasAttribute('popover')) return;
-    const type = e.newState === 'open' ? 'popoverOpen' : 'popoverClose';
-    lc.run(type, { el: e.target, state: e.newState, source: e.source });
-    // 联动 inert
-    if (e.newState === 'open') applyInertBackground(e.target, lc);
-    else removeInertBackground(e.target, lc);
-  }, true);
-  lc.scope().onCleanup(() => { /* signal 已处理 */ });
-}
-```
-
-#### `native/dialog.js`
-```js
-export function bindDialog(root, lc) {
-  // close 事件（不可取消）
-  root.addEventListener('close', (e) => {
-    if (e.target.tagName !== 'DIALOG') return;
-    lc.run('dialogClose', { el: e.target, returnValue: e.target.returnValue });
-  }, true);
-
-  // cancel 事件（ESC 触发，可 preventDefault）
-  root.addEventListener('cancel', (e) => {
-    if (e.target.tagName !== 'DIALOG') return;
-    const results = lc.runSync('dialogCancel', { el: e.target, event: e });
-    // 推荐只 return true，库会统一 preventDefault
-    if (results.some(r => r === true)) e.preventDefault();
-  }, true);
-
-  // backdrop 点击：必须排除点击 dialog 自身的空白区
-  root.addEventListener('click', (e) => {
-    const el = e.target;
-    if (!el || el.tagName !== 'DIALOG') return;
-    const rect = el.getBoundingClientRect();
-    const x = e.clientX, y = e.clientY;
-    const isBackdrop = !!rect && Number.isFinite(x) && Number.isFinite(y) &&
-      (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom);
-    if (isBackdrop) {
-      lc.run('dialogBackdropClick', { el, event: e, raw: e, isBackdrop: true });
-    }
-  }, true);
-}
-```
-
-#### `native/command.js`
-```js
-export function bindCommand(root, lc) {
-  root.addEventListener('click', (e) => {
-    const btn = e.target.closest?.('button[command]');
-    if (!btn) return;
-    const commandFor = btn.getAttribute('commandfor');
-    lc.run('command', {
-      el: btn,
-      command: btn.getAttribute('command'),
-      target: commandFor ? document.getElementById(commandFor) : null,
-      event: e,
-    });
-  }, true);
-}
-```
-
-#### `native/visibility.js`
-```js
-export function bindVisibility(lc) {
-  document.addEventListener('visibilitychange', () => {
-    const hidden = document.visibilityState === 'hidden';
-    lc.run('visibilityChange', { hidden });
-    lc.run(hidden ? 'pageHide' : 'pageRestore', { hidden });
-  });
-}
-```
-
-#### `native/idle.js`
-```js
-export function scheduleIdle(lc, fn, options) {
-  const scope = lc.scope();
-  const id = requestIdleCallback((deadline) => {
-    lc.run('idle', { deadline, fn });
-  }, options);
-  scope.onCleanup(() => cancelIdleCallback(id));
-  return id;
-}
-```
-
-#### `native/posttask.js`
-```js
-export function postTask(lc, fn, priority = 'user-visible') {
-  if (!window.scheduler?.postTask) {
-    // 降级
-    const p = priority === 'user-blocking' ? queueMicrotask
-            : priority === 'background'   ? (f => setTimeout(f, 0))
-            : (f => Promise.resolve().then(f));
-    return new Promise(r => p(() => r(fn())));
-  }
-  const controller = new AbortController();
-  lc.scope().onCleanup(() => controller.abort());
-  const typeMap = {
-    'user-blocking': 'taskUserBlocking',
-    'user-visible':  'taskUserVisible',
-    'background':    'taskBackground',
-  };
-  return scheduler.postTask((arg) => {
-    lc.run(typeMap[priority], { arg });
-    return fn();
-  }, { priority, signal: controller.signal });
-}
-```
-
-#### `native/view-transition.js`
-```js
-export function bindViewTransition(lc) {
-  lc.viewTransition = async (updateFn) => {
-    if (!document.startViewTransition) {
-      lc.run('transitionUpdate', { updateFn });
-      return updateFn();
-    }
-    const transition = document.startViewTransition(async () => {
-      lc.run('beforeTransition', { updateFn });
-      const result = await updateFn();
-      lc.run('transitionUpdate', { updateFn, result });
-      return result;
-    });
-    await transition.finished;
-    lc.run('afterTransition', { updateFn });
-  };
-}
-```
-
-#### `native/attr-proxy.js`
-```js
-const proxyMap = new WeakMap();
-
-export function createPropProxy(el, lc) {
-  const target = {};
-  const proxy = new Proxy(target, {
-    set(t, key, value) {
-      const oldVal = t[key];
-      if (Object.is(oldVal, value)) return true;
-      t[key] = value;
-      queueMicrotask(() => {
-        lc.run('propChanged', { el, prop: key, oldValue: oldVal, newValue: value });
-      });
-      return true;
-    },
-  });
-  proxyMap.set(el, proxy);
-  return proxy;
-}
-
-export function getPropProxy(el) { return proxyMap.get(el); }
-```
-
-#### `native/observers.js`
-```js
-export function observeResize(el, lc) {
-  const scope = lc.scopeOf(el) ?? lc.scope();
-  const ro = new ResizeObserver(entries => {
-    lc.run('resized', { el, entries });
-  });
-  ro.observe(el);
-  scope.onCleanup(() => ro.disconnect());
-}
-
-export function observeIntersection(el, lc, options) {
-  const scope = lc.scopeOf(el) ?? lc.scope();
-  const io = new IntersectionObserver(entries => {
-    lc.run('intersected', { el, entries });
-  }, options);
-  io.observe(el);
-  scope.onCleanup(() => io.disconnect());
-}
-```
-
-#### `native/trusted-types.js`
-```js
-let policy = null;
-if (typeof window !== 'undefined' && window.trustedTypes) {
-  policy = trustedTypes.createPolicy('lifecycle-kit', {
-    createHTML: (s) => s,     // 如需过滤，在此扩展
-    createScriptURL: (s) => s,
-  });
-}
-
-export function safeHTML(scope, el, html) {
-  const content = policy ? policy.createHTML(html) : html;
-  el.innerHTML = content;
-  scope.onCleanup(() => { el.innerHTML = ''; });
-}
-
-export function safeSetAttribute(scope, el, name, value) {
-  el.setAttribute(name, value);
-  scope.onCleanup(() => el.removeAttribute(name));
-}
-```
-
-#### `native/unload.js`
-```js
-export function bindUnload(lc) {
-  let leaving = false;
-
-  window.addEventListener('beforeunload', (e) => {
-    const results = lc.runSync('beforeLeave', { event: e });
-    if (results.some(r => typeof r === 'string' && r) || e.defaultPrevented) {
-      e.preventDefault();
-      e.returnValue = '';
-      return '';
-    }
-  });
-
-  window.addEventListener('pagehide', (e) => {
-    if (leaving) return;
-    leaving = true;
-    lc.runSync('pageUnload', { persisted: e.persisted });
-    lc.scope().dispose();      // 同步 dispose
-  });
-
-  window.addEventListener('pageshow', (e) => {
-    if (e.persisted) {
-      leaving = false;
-      lc.run('pageRestore', { persisted: true });
-    }
-  });
-}
-```
-
-#### `native/a11y.js`
-```js
-export function applyInertBackground(topEl, lc) {
-  [...document.body.children].forEach(el => {
-    if (el === topEl || el.hasAttribute('inert')) return;
-    el.setAttribute('inert', '');
-    el._lcInertBy = topEl;
-    lc.run('inertApplied', { el, by: topEl });
-  });
-}
-
-export function removeInertBackground(topEl, lc) {
-  document.querySelectorAll('[inert]').forEach(el => {
-    if (el._lcInertBy !== topEl) return;
-    el.removeAttribute('inert');
-    delete el._lcInertBy;
-    lc.run('inertRemoved', { el, by: topEl });
-  });
-}
-
-export function bindFocus(lc) {
-  document.addEventListener('focusin', (e) => {
-    lc.run('focusIn', { el: e.target });
-  }, true);
-  document.addEventListener('focusout', (e) => {
-    lc.run('focusOut', { el: e.target, related: e.relatedTarget });
-  }, true);
-  // autofocus 接管顺序：MutationObserver 检测新增 [autofocus]
-  const mo = new MutationObserver(muts => {
-    for (const m of muts) {
-      m.addedNodes.forEach(node => {
-        if (node.nodeType !== 1) return;
-        const auto = node.matches?.('[autofocus]') ? node
-                  : node.querySelector?.('[autofocus]');
-        if (auto) queueMicrotask(() => lc.run('autoFocused', { el: auto }));
-      });
-    }
-  });
-  mo.observe(document.body, { childList: true, subtree: true });
-  lc.scope().onCleanup(() => mo.disconnect());
-}
-```
-
-#### `native/upgrade.js`
-```js
-export function waitForUpgrade(tagName, lc) {
-  if (!window.customElements) return Promise.resolve();
-  const promise = customElements.whenDefined(tagName);
-  promise.then(() => lc.run('upgraded', { tagName }));
-  return promise;
-}
-```
-
-#### `native/lazy.js`
-```js
-export function bindLazy(root, lc) {
-  root.querySelectorAll('img[loading="lazy"], iframe[loading="lazy"]').forEach(el => {
-    if (el.complete) return;
-    el.addEventListener('load', () => {
-      lc.run('resourceLoaded', { el, type: el.tagName.toLowerCase() });
-    }, { once: true, signal: lc.scope().signal });
-  });
-}
-```
-
-#### `native/picture.js`
-```js
-export function bindPicture(root, lc) {
-  root.querySelectorAll('picture source').forEach(source => {
-    const media = source.getAttribute('media');
-    if (!media) return;
-    const mql = window.matchMedia(media);
-    const handler = (e) => lc.run('mediaChanged', { media, matches: e.matches });
-    mql.addEventListener('change', handler);
-    lc.scope().onCleanup(() => mql.removeEventListener('change', handler));
-  });
-}
-```
-
-#### `native/module.js`
-```js
-export function preloadModule(url, lc) {
-  const link = document.createElement('link');
-  link.rel = 'modulepreload';
-  link.href = url;
-  link.addEventListener('load', () => lc.run('moduleLoaded', { url }));
-  document.head.appendChild(link);
-}
-
-export function importModule(url, lc) {
-  return import(url).then(m => {
-    lc.run('moduleLoaded', { url, module: m });
-    return m;
-  });
-}
-```
-
-#### `native/streaming.js`
-```js
-export function bindStreaming(root, lc) {
-  const mo = new MutationObserver(muts => {
-    for (const m of muts) {
-      m.addedNodes.forEach(node => {
-        if (node.nodeType !== 1) return;
-        if (node.hasAttribute?.('data-patch')) {
-          lc.run('patchApplied', { el: node });
-        }
-      });
-    }
-  });
-  mo.observe(root, { childList: true, subtree: true });
-  lc.scope().onCleanup(() => mo.disconnect());
-}
-```
-
-#### `native/content-vis.js`
-```js
-export function bindContentVis(root, lc) {
-  // 优先使用原生事件：CSS 文件、内联 style 或类名设置的 content-visibility 均可触发
-  if ('oncontentvisibilityautostatechange' in Element.prototype) {
-    lc.scope().addEventListener(root, 'contentvisibilityautostatechange', (e) => {
-      lc.run(e.started ? 'contentRender' : 'contentUnrender', { el: e.target, raw: e });
-    }, true);
-    return;
-  }
-  // 旧浏览器回退：依赖内联 style 或 .content-vis 类名
-  const io = new IntersectionObserver(entries => {
-    entries.forEach(entry => {
-      const el = entry.target;
-      if (entry.isIntersecting) lc.run('contentRender', { el });
-      else lc.run('contentUnrender', { el });
-    });
-  });
-  root.querySelectorAll('[style*="content-visibility"], .content-vis').forEach(el => {
-    io.observe(el);
-  });
-  lc.scope().onCleanup(() => io.disconnect());
-}
-```
-
----
-
-## 5. 实现路线图（按阶段施工）
-
-### 阶段 1：核心骨架（可独立测试）
-
-**产出**：`core/*` + `scope/scope.js` + `runtime/element-state.js`
-
-**验收**：
-- `createLifecycle()` 返回的实例具备 §4.1 的全部 API 签名。
-- `lc.on('mount', fn)` 后 `lc.run('mount', ctx)` 会调用 `fn`。
-- `lc.on('mount', async fn)` 后 `lc.run('mount', ctx)` **立即返回**（deferred），`fn` 的异步部分进入微任务。
-- `lc.scope().setTimeout(fn, 100)` 后 `scope.dispose()` 会 `clearTimeout`。
-- `scope.createChild()` 后 `parent.dispose()` 会先 dispose 子 scope。
-- `lc.on('mount', fn, { once: true })` 二次 `run` 不调用 `fn`。
-- `handleError` 被调用时 `options.onError` 被调用。
-- `emitMetric` 被调用时 `options.onMetric` 被调用。
-
-### 阶段 2：DOM 钩子
-
-**产出**：`dom/ready.js`、`dom/visibility.js`、`dom/unload.js`、`dom/element.js`、`dom/resources.js`、`dom/upgrade.js`
-
-**验收**：
-- `<div data-lc-mount="foo">` 在 `LC.boot()` 后调用 `window.foo`。
-- `visibilitychange` 触发 `visibilityChange` + `pageHide`/`pageRestore`。
-- `beforeunload` 中 `lc.on('beforeLeave', () => 'confirm')` 触发非空 `e.returnValue`。
-- 元素 `connected` → `mount`，`disconnected` → `unmount`，再 connected → `remount`。
-- `pagehide` 只触发 `pageUnload`，**不得 dispose 根 scope**；bfcache `pageshow({persisted:true})` 后所有原生桥接仍有效。
-
-### 阶段 3：原生能力（一）
-
-**产出**：`native/popover.js`、`native/dialog.js`、`native/command.js`、`native/a11y.js`
-
-**验收**：
-- `<div popover>` 的 `showPopover()` 触发 `popoverOpen`，`hidePopover()` 触发 `popoverClose`。
-- `<dialog>` 的 `showModal()` 触发 `dialogOpen`，ESC 触发 `dialogCancel`（可被 `preventDefault` 阻止），关闭后触发 `dialogClose`。
-- `command="show-modal"` 按钮点击触发 `command` hook，`ctx.target` 为对应 dialog。
-- popover 打开时 body 的其他直接子元素被设置 `inert`，关闭后移除。
-
-### 阶段 4：原生能力（二）
-
-**产出**：`native/idle.js`、`native/posttask.js`、`native/view-transition.js`、`native/attr-proxy.js`、`native/observers.js`
-
-**验收**：
-- `lc.viewTransition(async () => {...})` 依次调用 `beforeTransition`（async kind，会等待完成）→ 用户 updateFn → `transitionUpdate` → `afterTransition`。
-- `lc.props(el).checked = true` 同步写回 `el.checked` 并触发 `propChanged`，同一 tick 内多次赋值只触发一次。
-- `ResizeObserver` 挂载的 `resized` 钩子在 `disconnectedCallback` 后不再触发。
-
-### 阶段 5：原生能力（三）
-
-**产出**：`native/trusted-types.js`、`native/lazy.js`、`native/picture.js`、`native/module.js`、`native/streaming.js`、`native/content-vis.js`、`native/upgrade.js`
-
-**验收**：
-- `lc.safeHTML(scope, el, '<p>hi</p>')` 在启用 Trusted Types 的环境下走 policy，`el.innerHTML` 为 `<p>hi</p>`。
-- `loading="lazy"` 图片 `load` 后触发 `resourceLoaded`。
-- `customElements.define` 的异步注册后触发 `upgraded`。
-
-### 阶段 6：SSR + 契约 + 构建
-
-**产出**：`runtime/ssr.js`、`runtime/contract.js`、`api/global.js`、`api/boot.js`、`api/events.js`、`package.json`
-
-**验收**：
-- `typeof window === 'undefined'` 时 `createLifecycle()` 不抛错，`ready` 钩子立即执行。
-- `lc.mount/update/unmount` 三个方法可用于框架适配器。
-- `window.LC` 存在且 `LC.version` 有值。
-- `LC.boot()` 幂等，重复调用不重复绑定。
-- 构建产物支持 ESM + IIFE。
-
----
-
-## 6. 构建配置
-
-**`package.json`**（生成此文件）：
-
-```json
-{
-  "name": "lifecycle-kit",
-  "version": "0.1.0",
-  "type": "module",
-  "main": "dist/lifecycle-kit.cjs",
-  "module": "dist/lifecycle-kit.esm.js",
-  "browser": "dist/lifecycle-kit.iife.js",
-  "exports": {
-    ".": {
-      "import": "./dist/lifecycle-kit.esm.js",
-      "require": "./dist/lifecycle-kit.cjs",
-      "browser": "./dist/lifecycle-kit.iife.js"
-    }
-  },
-  "files": ["dist", "src"],
-  "scripts": {
-    "build": "rollup -c",
-    "test": "node --test test/*.test.js",
-    "dev": "rollup -c -w"
-  },
-  "devDependencies": {
-    "rollup": "^4.0.0",
-    "@rollup/plugin-node-resolve": "^15.0.0",
-    "@rollup/plugin-terser": "^0.4.0"
-  }
-}
-```
-
-**`rollup.config.js`**（生成此文件）：
-
-- 输入：`src/index.js` + `src/api/global.js`
-- 输出三份：`esm` / `cjs` / `iife`（`name: 'LifecycleKit'`）
-- `iife` 走 terser，其他保留注释。
-
----
-
-## 7. 全局代码约定
-
-### 7.1 命名
-
-- 公共 API：camelCase，动词开头（`createLifecycle`、`bindPopover`、`scheduleIdle`）。
-- hook 类型：camelCase，无前缀（`popoverOpen`、`dialogCancel`、`pageHide`）。
-- 事件桥接：`lc:` 前缀 + hook 类型（`lc:popoverOpen`）。
-- 内部导出：`_` 前缀（`_registry`、`_scheduler`）。
-- 常量：UPPER_SNAKE（`ElemStatus`、`HOOK_KINDS`）。
-
-### 7.2 注释
-
-- 每个模块顶部：`// 职责：<一句话>`
-- 每个导出函数：JSDoc 注释，含 `@param` / `@returns`。
-- 硬约束相关的代码：`// 约束 C3：deferred 路径...`
-
-### 7.3 错误处理
-
-- 所有 `catch` 必须调 `handleError(e, { type, hookId, context })`，**禁止裸 `catch` 后 `console.log`**。
-- 用户钩子抛错后**不中断**同类型其他钩子，除非 hook 标记 `fatal: true`。
-
-### 7.4 测试
-
-- 使用 `node:test` 内置测试框架。
-- 每个模块至少 3 个用例：正常路径、异常路径、清理路径。
-- 测试 DOM 相关模块时用 `happy-dom`（`npm i -D happy-dom`）或 mock。
-
-### 7.5 依赖
-
-- **运行时零依赖**。`package.json` 的 `dependencies` 必须为空。
-- `devDependencies` 仅 `rollup` + 插件 + `happy-dom`。
-
----
-
-## 8. 完成标准（Definition of Done）
-
-一个模块被认为"完成"当且仅当：
-
-- [ ] 文件存在且路径符合 §3。
-- [ ] 顶部有职责注释。
-- [ ] 导出签名与 §4 完全一致。
-- [ ] 满足 §2 中相关的硬约束。
-- [ ] 有至少 3 个测试用例且通过。
-- [ ] `npm run build` 无警告。
-- [ ] `npm test` 全绿。
-
-整个库被认为"完成"当且仅当 §5 的 6 个阶段**全部**验收通过，且第 8 节所有检查项为勾选状态。
-
----
-
-## 9. 快速开始
-
-**对用户**：
+### 3.1 直接引入 auto.js
 
 ```html
-<script src="https://unpkg.com/lifecycle-kit/dist/lifecycle-kit.iife.js"></script>
+<script src="auto.js"></script>
 <script>
-  LC.on('mount', ({ el }) => console.log('mounted', el));
-  LC.on('popoverOpen', ({ el }) => console.log('popover', el.id));
+  LC.on('mount', ({ el }) => {
+    console.log('mounted', el);
+  });
+
+  LC.on('popoverOpen', ({ el }) => {
+    console.log('popover opened', el.id);
+  });
 </script>
 
 <div data-lc-mount="initCard">...</div>
 <div popover id="menu">...</div>
 ```
 
-**对 AI Agent**：直接从 §5 阶段 1 开始，按 §4 的签名逐个文件实现。**不要跳阶段**，每个阶段跑通验收再继续。不要启动调试页面，仅编写文件
+脚本会注册 `window.LC` 和 `window.LifecycleKit`，两者指向同一个实例，并立即执行 boot、声明式扫描和原生能力绑定。
+
+### 3.2 引入构建产物
+
+```html
+<script src="dist/lifecycle-kit.iife.js"></script>
+<script>
+  LC.on('mount', ({ el }) => console.log('mounted', el));
+</script>
+```
+
+行为与 `auto.js` 一致，区别仅在于输出经过压缩。
+
+### 3.3 使用 ESM
+
+```js
+import { createLifecycle } from './dist/lifecycle-kit.esm.js';
+
+const lc = createLifecycle({
+  debug: false,
+  autoBoot: true,
+  hookTimeout: 3000,
+  onError(err, payload) {
+    console.error('[lifecycle]', payload.type, err);
+  },
+});
+
+lc.on('mount', (ctx) => {
+  console.log('mounted', ctx.el);
+});
+```
+
+ESM/CJS 入口没有副作用：导入不会挂载 `window.LC`，也不会启动任何实例。新建的实例不携带预注册 hook 或监听，由 `autoBoot: true` 启动。仅导入 `createLifecycle` 而不调用它，不会创建后台实例。
+
+需要全局单例时显式安装：
+
+```js
+import LC, { autoInstall, installGlobal } from './dist/lifecycle-kit.esm.js';
+
+autoInstall();   // 挂载 window.LC / window.LifecycleKit，并 boot
+// installGlobal(); // 只挂载，不 boot
+
+LC.on('visibilityChange', ({ hidden }) => {
+  console.log(hidden ? 'hidden' : 'visible');
+});
+```
+
+ESM 入口导出 `createLifecycle`、`VERSION`、`installGlobal`、`autoInstall` 和默认单例。
+
+## 4. 配置项
+
+`createLifecycle(options)` 支持以下选项：
+
+| 选项 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `debug` | `boolean` | `false` | 输出调试日志，并以表格打印耗时统计 |
+| `ssr` | `boolean` | 自动检测 | 缺少 `window` 或 `document` 时为 `true`，可显式覆盖 |
+| `autoBoot` | `boolean` | `true` | 创建后自动绑定原生能力并扫描声明式属性 |
+| `hookTimeout` | `number` | `3000` | 异步 hook 超时时间，单位毫秒 |
+| `domEvents` | `boolean` | `true` | 是否派发 `lc:*` CustomEvent |
+| `eventPrefix` | `string` | `'lc:'` | CustomEvent 名称前缀 |
+| `trustedTypes` | `'auto' \| true \| false \| 'strict'` | `'auto'` | Trusted Types policy 策略 |
+| `trustedTypesPolicyName` | `string` | `'lifecycle-kit'` | policy 名称 |
+| `clearOnDispose` | `boolean` | `true` | 安全写入的内容是否在 scope 销毁时清除 |
+| `onError` | `(err, payload) => void` | — | 错误回调 |
+| `onMetric` | `(metric) => void` | — | 耗时统计回调 |
+| `logger` | `(event) => void` | — | 日志回调，参数为 `{ level, message, ...meta }` |
+
+`onError` 的 payload 为 `{ type, hookId, element, meta, fatal, error }`。`onMetric` 的 payload 为 `{ type, hookId, cost, start, end, status }`，其中 `status` 取 `complete`、`error` 或 `timeout`。
+
+## 5. 核心概念
+
+### 5.1 执行模式
+
+| 模式 | 行为 |
+|---|---|
+| `sync` | 在当前调用栈执行。注册 async 函数会警告并跳过 |
+| `deferred` | 同步部分立即执行，返回 Promise 的部分进入微任务 |
+| `async` | 串行执行，返回 Promise |
+
+内置类型映射：
+
+| 模式 | hook 类型 |
+|---|---|
+| `sync` | `ready`、`visibilityChange`、`pageHide`、`pageRestore`、`beforeLeave`、`pageUnload`、`popoverOpen`、`popoverClose`、`dialogOpen`、`dialogClose`、`dialogCancel`、`dialogBackdropClick`、`topLayerChange`、`command`、`attributeChanged`、`propChanged`、`focusIn`、`focusOut`、`autoFocused`、`inertApplied`、`inertRemoved`、`mediaChanged`、`resized`、`intersected`、`contentRender`、`contentUnrender`、`patchApplied`、`idle`、`idleTimeout` |
+| `deferred` | `create`、`mount`、`remount`、`unmount`、`update`、`upgraded`、`transitionUpdate`、`afterTransition` |
+| `async` | `resourcesLoaded`、`resourceLoaded`、`moduleLoaded`、`beforeTransition`、`taskUserBlocking`、`taskUserVisible`、`taskBackground` |
+
+`beforeTransition` 是 async kind。`lc.viewTransition()` 会等待它完成后再执行 `updateFn`，因此可以在其中进行异步准备。
+
+`attributeChanged`、`topLayerChange`、`idleTimeout` 等类型由应用通过 `lc.run` 主动触发。
+
+### 5.2 注册与触发
+
+`lc.on(type, fn)` 注册全局 hook：该类型每次运行都会触发。例如 `lc.on('mount', fn)` 会在每个通过 `lc.element()` 绑定的元素挂载时触发，`ctx.el` 指向当前元素。只监听单个元素时使用元素绑定：
+
+```js
+const off = lc.on('mount', (ctx) => {
+  console.log('mounted', ctx.el); // 所有元素
+});
+
+lc.element(el, {
+  mount: (ctx) => console.log('mounted', el), // 仅该元素
+});
+
+off();
+
+lc.once('mount', () => {
+  console.log('only once');
+});
+
+lc.register({
+  ready: [initLayout, initData],
+  mount: initCard,
+});
+
+lc.run('mount', { el: card });
+lc.runSync('ready', {});
+```
+
+| 方法 | 说明 |
+|---|---|
+| `on(type, fn, options?)` | 注册 hook，返回卸载函数 |
+| `once(type, fn, options?)` | 注册只执行一次的 hook |
+| `register(hooksMap, options?)` | 批量注册 |
+| `run(type, context)` | 按该类型的执行模式触发 |
+| `runSync(type, context)` | 强制同步触发 |
+| `simulate(type, context)` | 触发 hook，但不派发 `lc:*` 事件 |
+
+### 5.3 排序
+
+执行顺序：
+
+1. `priority` 升序，默认 `100`。
+2. 父子深度：`mount` 类父级优先，`unmount` 类子级优先。
+3. 注册顺序。
+
+父子关系由 `ownerId` 和 `parentId` 建立，与 DOM 结构无关：
+
+```js
+lc.on('mount', parentHook, { ownerId: 'card', priority: 100 });
+lc.on('mount', childHook, { parentId: 'card', priority: 100 });
+```
+
+相同 `ownerId` 的多个 hook 都会被保留，深度按其中最大的计算。`once` 标记保存在 `WeakMap` 中，不写入元素属性。注册序号在 `reset()` 后保持递增。
+
+自定义 hook 类型：
+
+```js
+lc.defineHook('cardReady', { kind: 'deferred', timeout: 2000 });
+```
+
+### 5.4 统一模型的边界
+
+统一的是 hook 的注册、排序、执行模式、超时、错误隔离、指标和清理机制，不统一各原生能力自身的状态语义。
+
+由调度器管理：
+
+- 注册、卸载、优先级、父子顺序和 `once`。
+- `sync` / `deferred` / `async` 的执行时机与微任务边界。
+- `hookTimeout`、`ctx.signal`、`ctx.onCleanup`。
+- 错误隔离、`onError`、`onMetric`、`logger`。
+- 元素状态机与 Scope 清理。
+- 自动 boot、声明式扫描和动态节点绑定。
+
+仅做事件转发，状态由浏览器或平台管理：
+
+- Popover、`<dialog>`、`command`、页面可见性、卸载、资源加载。
+- Observer、`content-visibility`、局部更新、焦点、`inert`、媒体查询。
+- View Transitions、`scheduler.postTask`、`requestIdleCallback`、模块加载、自定义元素升级。
+
+转发类 hook 不接管对话框模态栈、popover 顶层状态、Observer 的持续回调、View Transitions 的快照生命周期或 postTask 的优先级调度。需要操作原生对象时使用 `ctx.raw`：
+
+```js
+lc.on('popoverOpen', ({ el, raw }) => {
+  console.log(el, raw instanceof Event);
+});
+
+lc.on('resized', ({ entries, raw }) => {
+  console.log(entries[0].contentRect, raw);
+});
+```
+
+常见取值：
+
+| hook | `ctx.raw` |
+|---|---|
+| `popoverOpen`、`popoverClose`、`command`、`beforeLeave`、`pageUnload`、`pageRestore` | 原生 Event |
+| `dialogOpen`、`dialogClose`、`dialogCancel`、`dialogBackdropClick` | 原生 Event；由 `open` 属性观察触发时为 MutationRecord |
+| `visibilityChange`、`focusIn`、`focusOut`、`resourceLoaded`、`resourcesLoaded`、`mediaChanged` | 原生 Event |
+| `autoFocused` | 获得 autofocus 的元素 |
+| `inertApplied`、`inertRemoved` | 触发布景 inert 的 top-layer 元素 |
+| `resized`、`intersected` | ResizeObserver / IntersectionObserver 实例 |
+| `contentRender`、`contentUnrender` | IntersectionObserverEntry 或 `contentvisibilityautostatechange` 事件 |
+| `patchApplied` | MutationRecord |
+| `idle` | IdleDeadline |
+| `taskUserBlocking`、`taskUserVisible`、`taskBackground` | 调度参数 |
+| `moduleLoaded` | 模块命名空间或加载 Event |
+| `upgraded` | `customElements.whenDefined()` 返回的 Promise |
+| `beforeTransition`、`transitionUpdate`、`afterTransition` | `updateFn`、更新结果或 ViewTransition 对象 |
+
+通过 `lc.run(type, context)` 手动触发时，`ctx.raw` 由调用方传入。
+
+## 6. 元素生命周期
+
+```js
+const scope = lc.element(document.querySelector('#card'), {
+  mount(ctx) {
+    ctx.el.classList.add('is-ready');
+  },
+  update(ctx) {
+    console.log(ctx.prevProps, ctx.nextProps);
+  },
+  unmount(ctx) {
+    console.log('element unmounted', ctx.el);
+  },
+});
+```
+
+传入单个函数等价于 `{ mount: fn }`：
+
+```js
+lc.element(card, initCard);
+```
+
+元素加入 DOM 时触发 `mount`，移除时触发 `unmount` 并销毁该元素的 Scope，再次加入时触发 `remount`。重复调用 `lc.element()` 会合并 hooks，不会覆盖先前的注册。
+
+`ctx.state` 的状态：
+
+| 状态 | 说明 |
+|---|---|
+| `idle` | 尚未挂载 |
+| `sync_done` | 同步阶段完成 |
+| `async_pending` | 等待异步 hook |
+| `ready` | 挂载完成 |
+| `error` | 异常 |
+| `unmounted` | 已卸载 |
+
+异步 hook 用 `ctx.state.cancelled` 判断元素是否已卸载：
+
+```js
+lc.element(card, {
+  async mount(ctx) {
+    const data = await fetchData();
+    if (ctx.state.cancelled) return;
+    render(ctx.el, data);
+  },
+});
+```
+
+`options` 支持 `once`、`priority`、`ownerId`、`parentId` 和 `context`。`context` 中的字段会附加到该元素的 hook 上下文。
+
+| 方法 | 说明 |
+|---|---|
+| `lc.element(el, hooks, options?)` | 绑定元素生命周期，返回元素 Scope |
+| `lc.scopeOf(el)` | 读取元素 Scope，未绑定时返回 `null` |
+
+## 7. Scope
+
+Scope 托管副作用，销毁时统一清理：
+
+```js
+const scope = lc.scope();
+
+scope.setTimeout(() => console.log('timeout'), 1000);
+scope.addEventListener(window, 'resize', onResize);
+scope.fetch('/api/user');
+scope.onCleanup(() => console.log('cleanup'));
+
+scope.dispose();
+```
+
+`lc.scope()` 返回根 scope，`lc.scope(parentScope)` 或 `parentScope.createChild()` 创建子 scope。
+
+| 成员 | 说明 |
+|---|---|
+| `signal` | AbortSignal |
+| `disposed` | 是否已销毁 |
+| `onCleanup(fn)` | 注册清理函数，返回取消注册函数 |
+| `setTimeout(fn, ms)` | 托管定时器 |
+| `setInterval(fn, ms)` | 托管循环定时器 |
+| `addEventListener(target, type, fn, options?)` | 通过 AbortSignal 托管监听 |
+| `fetch(url, options?)` | 托管请求 |
+| `requestIdleCallback(fn, options?)` | 托管空闲回调 |
+| `postTask(fn, priority)` | 托管任务调度 |
+| `createChild()` | 创建子 scope |
+| `dispose()` | 销毁当前 scope |
+
+清理顺序为子 scope、AbortSignal、逆序 cleanup。单个 cleanup 抛错不影响后续 cleanup。
+
+Scope 销毁后再调用 `onCleanup(fn)`，fn 会立即执行；此后的 `setTimeout`、`addEventListener` 等注册不会触发回调。在已销毁的 scope 上注册副作用无效，应先创建新的子 scope。
+
+## 8. 属性代理
+
+`lc.props(el)` 返回的属性代理适用于 `checked`、`value`、`disabled` 等非字符串属性：
+
+```js
+const props = lc.props(input);
+
+props.checked = true;    // 同时写入 input.checked
+props.disabled = false;  // 同时写入 input.disabled
+```
+
+赋值同步写回元素同名属性，并在同一 tick 内合并为一次 `propChanged`：
+
+```js
+lc.on('propChanged', ({ el, prop, oldValue, newValue }) => {
+  console.log(prop, oldValue, newValue);
+});
+```
+
+## 9. 跨框架契约
+
+`lc.mount`、`lc.update`、`lc.unmount` 定义最小挂载契约，不包含框架运行时集成。框架生命周期到这三个方法的映射由适配器完成。
+
+```js
+await lc.mount(el, { id: 1 });
+await lc.update(el, { id: 1 }, { id: 2 });
+await lc.unmount(el);
+```
+
+对应 hook：
+
+```js
+lc.on('mount', ({ el, props }) => {});
+lc.on('update', ({ el, prevProps, nextProps }) => {});
+lc.on('unmount', ({ el }) => {});
+```
+
+适配器示例：[React](examples/react-adapter.js)、[Vue](examples/vue-adapter.js)、[Svelte](examples/svelte-adapter.js)。示例由 `npm test` 中的冒烟测试覆盖，CI 会同时执行构建和测试。
+
+## 10. 声明式绑定
+
+`data-lc-*` 属性把全局函数绑定到元素生命周期：
+
+| 属性 | 对应 hook | 值 |
+|---|---|---|
+| `data-lc-ready` | `ready` | 全局函数名 |
+| `data-lc-mount` | `mount` | 全局函数名 |
+| `data-lc-unmount` | `unmount` | 全局函数名 |
+| `data-lc-popover` | `popoverOpen` + `popoverClose` | 对象名 |
+| `data-lc-dialog` | `dialogOpen` + `dialogClose` + `dialogCancel` | 对象名 |
+| `data-lc-command` | `command` | 全局函数名 |
+| `data-lc-lazy` | `resourceLoaded` | 全局函数名 |
+| `data-lc-visibility` | `visibilityChange` | 全局函数名 |
+| `data-lc-before-leave` | `beforeLeave` | 全局函数名 |
+| `data-lc-once` | — | `"true"` 时所有 hook 只执行一次 |
+| `data-lc-priority` | — | 数字，默认 `100` |
+
+函数名支持点路径：
+
+```js
+window.user = {
+  initCard(ctx) {
+    console.log('card mounted', ctx.el);
+  },
+  menu: {
+    open(ctx) {},
+    close(ctx) {},
+  },
+  dialog: {
+    open(ctx) {},
+    close(ctx) {},
+    cancel(ctx) {},
+  },
+};
+```
+
+```html
+<div data-lc-mount="user.initCard" data-lc-priority="50"></div>
+<div popover id="menu" data-lc-popover="user.menu"></div>
+<dialog data-lc-dialog="user.dialog">
+  <button>关闭</button>
+</dialog>
+```
+
+`lc.namespace(name, hooks)` 批量注册全局命名空间：
+
+```js
+lc.namespace('user', { initCard, openMenu, closeMenu });
+```
+
+动态插入的声明式元素由 MutationObserver 扫描并绑定，绑定发生在浏览器执行观察器回调之后。
+
+## 11. 原生能力
+
+以下能力默认由 `autoBoot` 绑定。
+
+### 11.1 Popover
+
+监听 `toggle` 事件，触发 `popoverOpen` 或 `popoverClose`。打开时给 body 的其他直接子元素设置 `inert`，关闭时移除。
+
+```js
+lc.on('popoverOpen', ({ el }) => console.log('opened', el.id));
+lc.on('popoverClose', ({ el }) => console.log('closed', el.id));
+```
+
+### 11.2 Dialog
+
+- `dialogOpen`：`showModal()`、`show()` 或 `open` 属性打开。
+- `dialogClose`：关闭。
+- `dialogCancel`：按 ESC 触发。hook 返回 `true` 时由库调用 `preventDefault()`。
+- `dialogBackdropClick`：点击背景区域。判定依据为点击坐标是否落在 dialog 边框之外，点击 dialog 自身空白区不触发，上下文携带 `isBackdrop: true`。
+
+```js
+lc.on('dialogCancel', () => hasUnsavedChanges());
+
+lc.on('dialogBackdropClick', ({ el, isBackdrop }) => {
+  if (isBackdrop) el.close();
+});
+```
+
+也可以自行调用 `event.preventDefault()` 阻止关闭。两种方式选其一，不要同时使用。
+
+### 11.3 command 属性
+
+```html
+<button command="show-modal" commandfor="confirm-dialog">打开</button>
+<dialog id="confirm-dialog">...</dialog>
+```
+
+```js
+lc.on('command', ({ el, command, target, event }) => {
+  console.log(command, target);
+});
+```
+
+选择器限定为 `button[command]`，`ctx.target` 由 `commandfor` 解析。
+
+### 11.4 页面可见性与卸载
+
+- `visibilitychange` → `visibilityChange`、`pageHide`、`pageRestore`
+- `beforeunload` → `beforeLeave`
+- `pagehide` → `pageUnload`
+- `pageshow` 且 `persisted` 为 `true` → `pageRestore`
+
+`beforeLeave` 返回非空字符串会触发浏览器的离开确认：
+
+```js
+lc.on('beforeLeave', () => {
+  if (hasUnsavedChanges()) return '确定离开吗？';
+});
+
+lc.on('visibilityChange', ({ hidden }) => {
+  console.log(hidden ? 'hidden' : 'visible');
+});
+```
+
+`pagehide` 不销毁根 scope。页面进入 bfcache 后监听保持有效，恢复时 `pageRestore` 正常触发，原生能力桥接继续工作。
+
+### 11.5 资源加载
+
+- 元素的 `load` → `resourceLoaded`
+- `window` 的 `load` → `resourcesLoaded`
+- `loading="lazy"` 的图片和 iframe 也触发 `resourceLoaded`
+
+```js
+lc.on('resourceLoaded', ({ el, type, url }) => {
+  console.log(type, url);
+});
+```
+
+### 11.6 View Transitions
+
+```js
+await lc.viewTransition(async () => {
+  updatePageContent();
+});
+```
+
+依次触发 `beforeTransition`、传入的 `updateFn`、`transitionUpdate`、`afterTransition`。浏览器不支持时按相同顺序执行，不做过渡。
+
+### 11.7 观察器
+
+```js
+import { observeResize, observeIntersection } from './src/native/observers.js';
+
+observeResize(el, lc);
+
+observeIntersection(el, lc, {
+  rootMargin: '100px',
+  threshold: 0.1,
+});
+```
+
+对应 hook 为 `resized` 和 `intersected`。观察器注册到元素所在 scope，元素卸载或 scope 销毁时自动断开。这两个函数不从包根入口导出，需要按源码路径引入。
+
+### 11.8 其他集成
+
+| 能力 | hook / API |
+|---|---|
+| 焦点变化 | `focusIn`、`focusOut`、`autoFocused` |
+| 背景 inert | `inertApplied`、`inertRemoved` |
+| picture 媒体查询 | `mediaChanged`，支持动态插入的 `<source>` |
+| 局部更新 | `patchApplied` |
+| content-visibility | `contentRender`、`contentUnrender`。优先使用原生 `contentvisibilityautostatechange`，CSS 文件中的规则也能触发；旧浏览器回退到 IntersectionObserver，需要内联 style 或 `.content-vis` 类名 |
+| 自定义元素升级 | `upgraded` |
+| 模块加载 | `moduleLoaded` |
+| 任务调度 | `taskUserBlocking`、`taskUserVisible`、`taskBackground` |
+| 空闲回调 | `idle` |
+
+## 12. 安全写入
+
+```js
+const scope = lc.scope();
+
+lc.safeHTML(scope, container, '<p>content</p>');
+lc.safeSetAttribute(scope, container, 'aria-describedby', 'desc');
+```
+
+默认的 `trustedTypes: 'auto'` 不强制启用 Trusted Types：没有 `window.trustedTypes` 时直接写入字符串；检测到该 API 时才按需创建 policy。未配置 Trusted Types CSP 的页面使用默认配置不会报错。
+
+| 配置 | 行为 |
+|---|---|
+| `trustedTypes: 'auto'` | 默认值，仅当 `window.trustedTypes` 存在时创建 policy |
+| `trustedTypes: true` | 尝试创建 policy，不可用时退回字符串写入 |
+| `trustedTypes: 'strict'` | 必须创建 policy，不可用时抛错 |
+| `trustedTypes: false` | 不创建 policy，直接写入字符串 |
+| `trustedTypesPolicyName` | policy 名称，默认 `lifecycle-kit` |
+
+scope 销毁时，`safeHTML` 写入的内容被清空，`safeSetAttribute` 设置的属性被移除。写入根 scope 且不希望被清除时关闭该行为：
+
+```js
+lc.safeHTML(scope, el, '<p>content</p>', { clearOnDispose: false });
+lc.safeSetAttribute(scope, el, 'aria-describedby', 'desc', { clearOnDispose: false });
+```
+
+建议在元素 scope 中写入，卸载时自动清理。
+
+## 13. SSR 与 Worker
+
+SSR 检测条件为 `typeof window === 'undefined' || typeof document === 'undefined'`，可用 `ssr` 显式覆盖：
+
+```js
+const lc = createLifecycle({ ssr: true });
+
+lc.on('ready', () => {
+  console.log('ready immediately in SSR');
+});
+```
+
+SSR 行为：`ready` 注册后立即执行；其他 DOM hook 注册为 no-op 并警告；`lc.element` 返回可用 scope 但不操作 DOM；`boot` 跳过。
+
+Worker 环境缺少 `window` / `document`，检测结果为 `ssr: true`，DOM hook 禁用并输出警告。设置 `ssr: false` 可覆盖检测结果，但 DOM 能力仍取决于实际环境。
+
+## 14. 事件桥接
+
+`domEvents` 为 `true` 时，hook 调用同时派发 CustomEvent，名称为 `eventPrefix` 加 hook 类型：
+
+```js
+document.addEventListener('lc:popoverOpen', (event) => {
+  console.log(event.detail.el);
+});
+
+const app = createLifecycle({ eventPrefix: 'app:' });
+document.addEventListener('app:popoverOpen', (event) => {
+  console.log(event.detail.el);
+});
+```
+
+`domEvents: false` 时完全不派发。自定义 hook 类型遵循相同命名规则。`lc.simulate(type, context)` 只执行 hook，不派发事件。
+
+## 15. 错误处理与耗时统计
+
+```js
+const lc = createLifecycle({
+  onError(err, payload) {
+    reportError(err, payload);
+  },
+  onMetric(metric) {
+    console.log(metric.type, metric.cost, metric.status);
+  },
+  logger(event) {
+    console.log(event.level, event.message);
+  },
+  debug: true,
+});
+```
+
+执行规则：
+
+- 单个 hook 抛错不中断同类型后续 hook。
+- `fatal: true` 的 hook 抛错会继续向外抛出。
+- async hook 超过 `hookTimeout` 按错误处理，指标中记为 `status: 'timeout'`。
+- sync hook 返回 Promise 会警告并忽略结果，Promise 的错误仍会上报。
+- 单个 cleanup 抛错不影响后续 cleanup。
+
+每个 hook 上下文注入 `ctx.signal`，结束时自动 abort：
+
+| 结束方式 | `signal.reason` |
+|---|---|
+| 正常 | `complete` |
+| 抛错 | `error` |
+| 超时 | `timeout`，同时触发 `onError` |
+
+`ctx.onCleanup(fn)` 注册的清理函数按逆序执行，返回的函数可用于取消注册。常见资源的清理方式：
+
+| 资源 | 清理方式 |
+|---|---|
+| `scheduler.postTask` | 传入 `ctx.signal`，或用 `ctx.onCleanup` 取消 |
+| `requestIdleCallback` | `ctx.onCleanup(() => cancelIdleCallback(id))` |
+| `setTimeout` / `setInterval` | `clearTimeout` / `clearInterval` |
+| Observer | `ctx.onCleanup(() => observer.disconnect())` |
+| `<dialog>` 模态 | 模态栈不可通过信号取消，cleanup 中判断 `dialog.open` 后调用 `dialog.close()` |
+| `fetch` | 使用 `ctx.signal` 或 Scope 托管的 fetch |
+| `addEventListener` | 使用 `ctx.signal` 或 `ctx.onCleanup` 移除监听 |
+| `requestAnimationFrame` | `ctx.onCleanup(() => cancelAnimationFrame(id))` |
+| View Transitions | 已开始的过渡不可取消，cleanup 后忽略过期结果 |
+
+```js
+lc.on('mount', async (ctx) => {
+  const observer = new ResizeObserver(() => console.log('resized'));
+  observer.observe(ctx.el);
+  ctx.onCleanup(() => observer.disconnect());
+
+  const idleId = requestIdleCallback(() => console.log('idle work'));
+  ctx.onCleanup(() => cancelIdleCallback(idleId));
+
+  const dialog = ctx.el.querySelector('dialog');
+  if (dialog) {
+    dialog.showModal();
+    ctx.onCleanup(() => {
+      if (dialog.open) dialog.close();
+    });
+  }
+
+  await waitForReadyState();
+});
+```
+
+长期存在的资源应注册在 Scope 上，而不是 hook 上下文。
+
+## 16. 启动与重置
+
+```js
+lc.boot();
+lc.boot(document.querySelector('#app'));
+```
+
+`boot` 幂等，重复调用不会重复绑定。
+
+`lc.reset()` 执行：销毁根 scope 与元素 scope、清理元素状态、清空 hook 与错误上报队列、清空声明式绑定缓存；`autoBoot` 开启时重新 boot。
+
+`reset()` 是重建实例语义：会触发元素 scope 的 unmount 清理，但不触发 `pageUnload`，该 hook 只由浏览器的 `pagehide` 事件产生。
+
+## 17. 完整示例
+
+```html
+<div id="card" data-lc-mount="demo.initCard">
+  <button command="show-modal" commandfor="confirm">删除</button>
+</div>
+
+<dialog id="confirm">
+  <p>确认删除？</p>
+  <button command="close" commandfor="confirm">取消</button>
+</dialog>
+
+<div popover id="menu">菜单内容</div>
+```
+
+```js
+import { createLifecycle } from './dist/lifecycle-kit.esm.js';
+
+const lc = createLifecycle({
+  onError(err, payload) {
+    console.error(payload.type, err);
+  },
+});
+
+lc.namespace('demo', {
+  initCard({ el }) {
+    el.classList.add('is-ready');
+  },
+});
+
+lc.on('dialogOpen', ({ el }) => {
+  console.log('dialog opened', el.id);
+});
+
+lc.on('dialogCancel', () => false);
+
+lc.on('popoverOpen', ({ el }) => {
+  console.log('popover opened', el.id);
+});
+
+lc.on('visibilityChange', ({ hidden }) => {
+  document.body.classList.toggle('is-hidden', hidden);
+});
+```
+
+## 18. 浏览器兼容性
+
+库在能力缺失时不抛错，对应的 hook 不触发。
+
+| 能力 | 最低版本（Chrome / Firefox / Safari） | 缺失时行为 |
+|---|---|---|
+| AbortController / AbortSignal | 66 / 57 / 11.1 | 核心依赖，需要 polyfill |
+| MutationObserver | 18 / 14 / 6.1 | 仅静态扫描，动态节点不绑定 |
+| Popover API | 114 / 125 / 17 | popover hook 不触发 |
+| `<dialog>` | 37 / 98 / 15.4 | dialog hook 不触发 |
+| `command` 属性 | 135 / 128 / 19 | `command` hook 不触发 |
+| View Transitions | 111 / — / 18 | 按顺序执行更新逻辑，无过渡 |
+| `scheduler.postTask` | 55 / — / 16.4 | 降级到 queueMicrotask / setTimeout |
+| `requestIdleCallback` | 47 / 55 / 16.4 | 降级到 setTimeout |
+| content-visibility | 85 / 125 / 18 | 原生事件优先（Chrome 115+）；旧版回退 IntersectionObserver，需内联 style 或 `.content-vis` |
+| Trusted Types | 83 / — / 17 | `auto` 直接写字符串，`strict` 抛错 |
+| ResizeObserver | 64 / 69 / 13.1 | `resized` 不触发 |
+| IntersectionObserver | 51 / 55 / 12.1 | `intersected` 不触发 |
+| `matchMedia` | 9 / 6 / 5.1 | `mediaChanged` 不触发 |
+| `customElements.whenDefined` | 54 / 63 / 10.1 | `upgraded` 不触发 |
+| `fetch` | 42 / 39 / 10.1 | Scope.fetch 不可用 |
+
+## 19. 目录结构
+
+```text
+.
+├── package.json
+├── package-lock.json
+├── LICENSE
+├── CHANGELOG.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+├── rollup.config.js
+├── auto.js                      # 构建产物
+├── README.md
+├── README.en.mc
+├── types/
+│   └── index.d.ts
+├── .gitignore
+├── .npmignore
+├── .github/
+│   ├── workflows/ci.yml
+│   ├── ISSUE_TEMPLATE/
+│   │   ├── bug_report.md
+│   │   └── feature_request.md
+│   └── PULL_REQUEST_TEMPLATE.md
+├── examples/
+│   ├── react-adapter.js
+│   ├── vue-adapter.js
+│   └── svelte-adapter.js
+├── src/
+│   ├── index.js                 # ESM/CJS 入口
+│   ├── auto-entry.js            # IIFE / auto.js 入口
+│   ├── lifecycle.js
+│   ├── api/                     # global / declarative / events / boot
+│   ├── core/                    # scheduler / hook-registry / hook-kind /
+│   │                            # order / once / errors / metrics / symbols / logger
+│   ├── scope/                   # scope / timers / listeners / requests
+│   ├── runtime/                 # element-state / async-hook / ssr / contract
+│   ├── dom/                     # ready / resources / visibility / unload /
+│   │                            # element / upgrade
+│   └── native/                  # 原生能力桥接模块
+├── dist/                        # 构建产物：esm / cjs / iife
+└── test/
+    ├── core.test.js
+    ├── examples.test.js
+    ├── scope.test.js
+    └── native.test.js
+```
+
+变更记录见 [CHANGELOG.md](CHANGELOG.md)。
