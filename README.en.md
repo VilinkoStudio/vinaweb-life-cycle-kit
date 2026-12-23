@@ -2,9 +2,12 @@
 
 Repository: `vinaweb-life-cycle-kit`. npm package: `lifecycle-kit`. This is a zero-runtime-dependency browser lifecycle scheduler. A single hook model covers page lifecycle, element lifecycle, and native capability bridges, with defined scheduling order, error isolation, metrics, and effect cleanup.
 
-[中文](README.md) · [Changelog](CHANGELOG.md)
+[中文](README.md)
 
 ESM examples use local build output. Run `npm run build` first. Once the package is published, replace import paths with `lifecycle-kit`.
+
+>[!CAUTION]
+> Do not use in production environments during the early development phase.
 
 ## 1. Structure
 
