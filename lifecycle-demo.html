@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LIFECYCLE KIT — 调度监视器</title>
+<style>
+  :root{
+    --ink:#141414;
+    --line:#141414;
+    --hair:#dedede;
+    --paper:#ffffff;
+    --muted:#7a7a7a;
+    --accent:#d9432f;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace;
+    --sans:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  }
+  *{box-sizing:border-box;}
+  html,body{margin:0;padding:0;background:var(--paper);color:var(--ink);font-family:var(--sans);}
+  body{font-size:13px;line-height:1.5;-webkit-font-smoothing:antialiased;}
+
+  /* 平面线条：1px 边框、无圆角、无阴影 */
+  .frame{border:1px solid var(--line);}
+  .hair{border-bottom:1px solid var(--hair);}
+
+  header{
+    display:flex;align-items:flex-end;justify-content:space-between;gap:16px;
+    padding:18px 22px 15px;border-bottom:1px solid var(--line);
+  }
+  header h1{
+    margin:0;font-size:20px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;
+  }
+  header .sub{margin-top:6px;font-family:var(--mono);font-size:11px;color:var(--muted);letter-spacing:.06em;}
+  header .meta{display:flex;align-items:center;gap:18px;font-family:var(--mono);font-size:11px;}
+  .live{display:flex;align-items:center;gap:7px;letter-spacing:.1em;}
+  .dot{width:8px;height:8px;background:var(--ink);display:inline-block;}
+  .dot.busy{background:var(--accent);animation:blink .6s steps(1,end) infinite;}
+  @keyframes blink{50%{opacity:.15;}}
+  .ver{border:1px solid var(--line);padding:2px 7px;}
+
+  .layout{display:grid;grid-template-columns:352px 1fr;min-height:calc(100vh - 79px);}
+  .pane-left{border-right:1px solid var(--line);}
+  .pane-right{display:flex;flex-direction:column;min-width:0;}
+
+  .sec{border-bottom:1px solid var(--line);padding:14px 16px 16px;}
+  .sec:last-child{border-bottom:0;}
+  .sec-h{
+    display:flex;align-items:baseline;justify-content:space-between;
+    margin-bottom:11px;
+  }
+  .sec-h .t{font-family:var(--mono);font-size:11px;letter-spacing:.14em;text-transform:uppercase;font-weight:600;}
+  .sec-h .n{font-family:var(--mono);font-size:10px;color:var(--muted);}
+  .sec-h .idx{color:var(--accent);margin-right:8px;}
+
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:6px;}
+  .grid.one{grid-template-columns:1fr;}
+  .grid.three{grid-template-columns:1fr 1fr 1fr;}
+
+  button{
+    appearance:none;font-family:var(--mono);font-size:11px;letter-spacing:.02em;
+    background:var(--paper);color:var(--ink);border:1px solid var(--line);
+    padding:7px 8px;cursor:pointer;text-align:left;transition:background .1s,color .1s;
+    display:flex;align-items:center;justify-content:space-between;gap:6px;
+  }
+  button:hover{background:var(--ink);color:var(--paper);}
+  button:active{transform:translateY(1px);}
+  button .k{font-size:9px;opacity:.55;}
+  button.primary{background:var(--ink);color:var(--paper);}
+  button.primary:hover{background:var(--accent);border-color:var(--accent);}
+  button.accent{border-color:var(--accent);color:var(--accent);}
+  button.accent:hover{background:var(--accent);color:var(--paper);}
+  button.wide{grid-column:1 / -1;}
+
+  .note{font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:9px;line-height:1.6;}
+
+  /* 元素演示槽 */
+  .slot{border:1px dashed var(--line);min-height:56px;padding:8px;margin-top:8px;display:flex;align-items:center;}
+  .slot.empty::after{content:"// 元素未挂载";font-family:var(--mono);font-size:10px;color:var(--muted);}
+  #demo-card{
+    width:100%;border:1px solid var(--line);padding:8px 10px;font-family:var(--mono);font-size:11px;
+    display:flex;justify-content:space-between;align-items:center;
+  }
+  #demo-card .id{font-weight:600;}
+  #demo-card .st{color:var(--accent);}
+  .statebar{font-family:var(--mono);font-size:10px;color:var(--muted);margin-top:7px;}
+
+  /* 统计条 */
+  .stats{
+    display:grid;grid-template-columns:repeat(8,1fr);border-bottom:1px solid var(--line);
+  }
+  .stat{padding:11px 10px;border-right:1px solid var(--hair);}
+  .stat:last-child{border-right:0;}
+  .stat .v{font-family:var(--mono);font-size:18px;font-weight:600;line-height:1.1;}
+  .stat .l{font-family:var(--mono);font-size:9px;color:var(--muted);letter-spacing:.08em;margin-top:4px;text-transform:uppercase;}
+  .stat.err .v,.stat.tmo .v{color:var(--accent);}
+
+  /* tab */
+  .tabs{display:flex;border-bottom:1px solid var(--line);}
+  .tab{
+    padding:10px 16px;font-family:var(--mono);font-size:11px;letter-spacing:.1em;
+    border-right:1px solid var(--hair);cursor:pointer;background:var(--paper);
+    display:flex;align-items:center;gap:7px;user-select:none;
+  }
+  .tab .badge{width:6px;height:6px;background:var(--accent);display:none;}
+  .tab.hasnew .badge{display:inline-block;}
+  .tab.active{background:var(--ink);color:var(--paper);}
+  .tab-right{margin-left:auto;display:flex;align-items:center;gap:8px;padding:0 12px;}
+  .tab-right button{padding:5px 9px;font-size:10px;}
+
+  .view{flex:1;display:none;overflow:auto;}
+  .view.active{display:block;}
+
+  /* 时间线 */
+  .tl-head,.tl-row{
+    display:grid;grid-template-columns:44px 96px 78px 1fr 66px 74px 120px;gap:0;
+    align-items:center;font-family:var(--mono);font-size:11px;
+    padding:0 14px;border-bottom:1px solid var(--hair);
+  }
+  .tl-head{position:sticky;top:0;background:var(--paper);border-bottom:1px solid var(--line);
+    font-size:9px;letter-spacing:.1em;color:var(--muted);text-transform:uppercase;height:30px;z-index:1;}
+  .tl-row{min-height:32px;cursor:pointer;}
+  .tl-row:hover{background:#f4f4f4;}
+  .tl-row .seq{color:var(--muted);}
+  .tl-row .time{color:var(--muted);font-size:10px;}
+  .tl-row .type{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .tl-row .cost{text-align:right;color:var(--muted);font-size:10px;}
+  .tl-row .src{font-size:10px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .tl-row .detail{display:none;grid-column:1 / -1;border-top:1px dashed var(--hair);padding:8px 4px;color:var(--muted);font-size:10px;white-space:pre-wrap;word-break:break-all;}
+  .tl-row.open .detail{display:block;}
+
+  .kind{display:inline-block;font-size:9px;letter-spacing:.06em;padding:2px 6px;text-transform:uppercase;}
+  .kind.sync{background:var(--ink);color:var(--paper);}
+  .kind.deferred{border:1px dashed var(--ink);color:var(--ink);}
+  .kind.async{border:1px solid var(--accent);color:var(--accent);}
+  .status{font-size:10px;text-transform:uppercase;letter-spacing:.04em;}
+  .status.complete{color:var(--muted);}
+  .status.error,.status.timeout{color:var(--accent);font-weight:600;}
+
+  .empty-state{padding:40px 20px;text-align:center;font-family:var(--mono);font-size:11px;color:var(--muted);}
+
+  /* 执行序列视图 */
+  .seq-wrap{padding:18px 22px;}
+  .seq-title{font-family:var(--mono);font-size:12px;letter-spacing:.12em;text-transform:uppercase;font-weight:600;margin-bottom:4px;}
+  .seq-sub{font-family:var(--mono);font-size:10px;color:var(--muted);margin-bottom:18px;}
+  .steps{position:relative;padding-left:26px;}
+  .steps::before{content:"";position:absolute;left:7px;top:6px;bottom:6px;width:1px;background:var(--line);}
+  .step{position:relative;padding:7px 0 7px 4px;font-family:var(--mono);font-size:12px;}
+  .step::before{
+    content:"";position:absolute;left:-23px;top:14px;width:9px;height:9px;
+    background:var(--paper);border:1px solid var(--ink);
+  }
+  .step.async::before{border-color:var(--accent);}
+  .step.micro::before{background:var(--ink);}
+  .step .no{color:var(--muted);margin-right:12px;}
+  .step .tag{font-size:9px;letter-spacing:.08em;text-transform:uppercase;border:1px solid var(--hair);padding:1px 5px;margin-left:8px;color:var(--muted);}
+  .step.error{color:var(--accent);}
+  .step.error::before{border-color:var(--accent);background:var(--accent);}
+
+  .legend{
+    display:grid;grid-template-columns:repeat(3,1fr);border-top:1px solid var(--line);
+  }
+  .legend .cell{padding:14px 16px;border-right:1px solid var(--hair);}
+  .legend .cell:last-child{border-right:0;}
+  .legend .h{display:flex;align-items:center;gap:8px;margin-bottom:7px;}
+  .legend .h b{font-family:var(--mono);font-size:11px;letter-spacing:.1em;text-transform:uppercase;}
+  .legend p{margin:0;font-family:var(--mono);font-size:10px;color:var(--muted);line-height:1.65;}
+
+  @media(max-width:860px){
+    .layout{grid-template-columns:1fr;}
+    .pane-left{border-right:0;border-bottom:1px solid var(--line);}
+    .stats{grid-template-columns:repeat(4,1fr);}
+    .stat:nth-child(4){border-right:0;}
+    .tl-head,.tl-row{grid-template-columns:36px 76px 66px 1fr 56px 60px;}
+    .tl-head .c-src,.tl-row .src{display:none;}
+    .legend{grid-template-columns:1fr;}
+    .legend .cell{border-right:0;border-bottom:1px solid var(--hair);}
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>Lifecycle Kit <span style="color:var(--accent)">/</span> 调度监视器</h1>
+    <div class="sub">HOOK SCHEDULER VISUALIZER &nbsp;·&nbsp; sync / deferred / async &nbsp;·&nbsp; 顺序 · 耗时 · 状态</div>
+  </div>
+  <div class="meta">
+    <span class="live"><span class="dot" id="live-dot"></span><span id="live-text">READY</span></span>
+    <span class="ver" id="ver">v--</span>
+  </div>
+</header>
+
+<div class="layout">
+  <!-- 左栏：触发器 -->
+  <aside class="pane-left">
+    <section class="sec">
+      <div class="sec-h"><span class="t"><span class="idx">01</span>页面生命周期</span><span class="n">PAGE</span></div>
+      <div class="grid">
+        <button data-run="ready">ready <span class="k">sync</span></button>
+        <button data-run="resourcesLoaded">resourcesLoaded <span class="k">async</span></button>
+        <button data-run="visibilityChange" data-ctx='{"hidden":true}'>visibilityChange <span class="k">sync</span></button>
+        <button data-run="visibilityChange" data-ctx='{"hidden":false}'>visible <span class="k">sync</span></button>
+        <button data-run="beforeLeave">beforeLeave <span class="k">sync</span></button>
+        <button data-run="pageRestore">pageRestore <span class="k">sync</span></button>
+        <button data-run="pageHide">pageHide <span class="k">sync</span></button>
+        <button data-run="pageUnload">pageUnload <span class="k">sync</span></button>
+      </div>
+      <div class="note">由原生事件（DOMContentLoaded / visibilitychange / beforeunload / pagehide）经桥接层转成 hook。</div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-h"><span class="t"><span class="idx">02</span>元素生命周期</span><span class="n">ELEMENT</span></div>
+      <div class="grid three">
+        <button id="el-mount">挂载</button>
+        <button id="el-update">更新</button>
+        <button id="el-unmount">卸载</button>
+      </div>
+      <div class="slot empty" id="slot">
+        <article id="demo-card" style="display:none">
+          <span class="id">#demo-card</span>
+          <span class="st" id="card-st">idle</span>
+        </article>
+      </div>
+      <div class="statebar">state: <span id="el-state">idle</span> &nbsp;·&nbsp; 真实 DOM 插拔 → MutationObserver → mount / unmount / remount</div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-h"><span class="t"><span class="idx">03</span>原生能力桥接</span><span class="n">NATIVE</span></div>
+      <div class="grid">
+        <button data-run="popoverOpen" data-ctx='{"el":"#menu"}'>popoverOpen <span class="k">sync</span></button>
+        <button data-run="popoverClose" data-ctx='{"el":"#menu"}'>popoverClose <span class="k">sync</span></button>
+        <button data-run="dialogOpen" data-ctx='{"el":"#dlg"}'>dialogOpen <span class="k">sync</span></button>
+        <button data-run="dialogClose" data-ctx='{"el":"#dlg"}'>dialogClose <span class="k">sync</span></button>
+        <button data-run="focusIn" data-ctx='{"el":"#field"}'>focusIn <span class="k">sync</span></button>
+        <button data-run="propChanged" data-ctx='{"prop":"checked","oldValue":false,"newValue":true}'>propChanged <span class="k">sync</span></button>
+        <button data-run="resized" data-ctx='{"el":"#demo-card"}'>resized <span class="k">sync</span></button>
+        <button data-run="idle" data-ctx='{"raw":"IdleDeadline"}'>idle <span class="k">sync</span></button>
+        <button data-run="taskUserBlocking">taskUserBlocking <span class="k">async</span></button>
+        <button data-run="taskBackground">taskBackground <span class="k">async</span></button>
+      </div>
+    </section>
+
+    <section class="sec">
+      <div class="sec-h"><span class="t"><span class="idx">04</span>调度机制演示</span><span class="n">SCHEDULER</span></div>
+      <div class="grid">
+        <button class="primary" id="demo-modes">▶ 三种模式对比 <span class="k">sync/deferred/async</span></button>
+        <button id="demo-order">排序：priority + 父子深度</button>
+        <button id="demo-once">once：只执行一次</button>
+        <button id="demo-error">错误隔离 + onError</button>
+        <button id="demo-timeout">async 超时 (timeout)</button>
+        <button id="demo-cleanup">onCleanup 逆序清理</button>
+        <button id="demo-bridge" class="wide">事件桥接 lc:* CustomEvent 概览</button>
+      </div>
+      <div class="note">点击后右侧「执行序列」展示真实执行顺序；时间线同步记录每次 hook 的耗时与状态。</div>
+    </section>
+  </aside>
+
+  <!-- 右栏：监视器 -->
+  <main class="pane-right">
+    <div class="stats" id="stats">
+      <div class="stat"><div class="v" id="s-total">0</div><div class="l">total</div></div>
+      <div class="stat"><div class="v" id="s-sync">0</div><div class="l">sync</div></div>
+      <div class="stat"><div class="v" id="s-deferred">0</div><div class="l">deferred</div></div>
+      <div class="stat"><div class="v" id="s-async">0</div><div class="l">async</div></div>
+      <div class="stat"><div class="v" id="s-ok">0</div><div class="l">complete</div></div>
+      <div class="stat err"><div class="v" id="s-err">0</div><div class="l">error</div></div>
+      <div class="stat tmo"><div class="v" id="s-tmo">0</div><div class="l">timeout</div></div>
+      <div class="stat"><div class="v" id="s-event">0</div><div class="l">lc:* events</div></div>
+    </div>
+
+    <div class="tabs">
+      <div class="tab active" data-view="timeline">实时时间线<span class="badge"></span></div>
+      <div class="tab" data-view="sequence">执行序列<span class="badge"></span></div>
+      <div class="tab-right"><button id="btn-pause">暂停</button><button id="btn-clear">清空</button></div>
+    </div>
+
+    <div class="view active" id="view-timeline">
+      <div class="tl-head">
+        <span>#</span><span>time</span><span>kind</span><span>hook type</span>
+        <span style="text-align:right">cost</span><span>status</span><span class="c-src">source</span>
+      </div>
+      <div id="tl-body"></div>
+      <div class="empty-state" id="tl-empty">// 等待调度… 点击左侧触发器或在页面加载时捕获 ready</div>
+    </div>
+
+    <div class="view" id="view-sequence">
+      <div class="seq-wrap">
+        <div class="seq-title" id="seq-title">// 未选择演示</div>
+        <div class="seq-sub" id="seq-sub">点击左侧「调度机制演示」中的按钮查看真实执行顺序</div>
+        <div class="steps" id="seq-steps"></div>
+      </div>
+      <div class="legend">
+        <div class="cell">
+          <div class="h"><span class="kind sync">sync</span><b>同步</b></div>
+          <p>在当前调用栈立即执行，按 priority → 深度 → 注册顺序。注册 async 函数会被跳过并告警。</p>
+        </div>
+        <div class="cell">
+          <div class="h"><span class="kind deferred">deferred</span><b>延迟</b></div>
+          <p>同步部分立即执行；返回 Promise 的部分进入微任务队列，由 onDeferredSettled 收敛状态。</p>
+        </div>
+        <div class="cell">
+          <div class="h"><span class="kind async">async</span><b>异步串行</b></div>
+          <p>按 runSeries 逐个 await 执行，返回 Promise；单次超过 hookTimeout 记为 timeout。</p>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script src="./auto.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var createLC = (window.LC && window.LC.createLifecycle) ||
+                 (window.LifecycleKit && window.LifecycleKit.createLifecycle);
+  if (!createLC) {
+    document.getElementById('tl-empty').textContent = '// 未能载入 auto.js，请确认文件位于同一目录';
+    return;
+  }
+
+  // 与 src/core/hook-kind.js 保持一致，用于徽章与统计
+  var KIND = {
+    ready:'sync', resourcesLoaded:'async', visibilityChange:'sync', pageHide:'sync',
+    pageRestore:'sync', beforeLeave:'sync', pageUnload:'sync',
+    popoverOpen:'sync', popoverClose:'sync', dialogOpen:'sync', dialogClose:'sync',
+    dialogCancel:'sync', dialogBackdropClick:'sync', topLayerChange:'sync', command:'sync',
+    attributeChanged:'sync', propChanged:'sync', focusIn:'sync', focusOut:'sync',
+    autoFocused:'sync', inertApplied:'sync', inertRemoved:'sync', mediaChanged:'sync',
+    resized:'sync', intersected:'sync', contentRender:'sync', contentUnrender:'sync',
+    patchApplied:'sync',
+    create:'deferred', mount:'deferred', remount:'deferred', unmount:'deferred',
+    update:'deferred', upgraded:'deferred',
+    resourceLoaded:'async', moduleLoaded:'async', idle:'sync', idleTimeout:'sync',
+    beforeTransition:'async', transitionUpdate:'deferred', afterTransition:'deferred',
+    taskUserBlocking:'async', taskUserVisible:'async', taskBackground:'async'
+  };
+
+  var seq = 0, paused = false, total = 0, counts = {}, eventCount = 0;
+  var ctxNotes = new Map();
+  var rows = [];
+  var MAX = 300;
+
+  var $ = function (id) { return document.getElementById(id); };
+  function kindOf(t) { return KIND[t] || 'sync'; }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function clock() {
+    var d = new Date();
+    function p(n, w) { return String(n).padStart(w || 2, '0'); }
+    return p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds()) + '.' + p(d.getMilliseconds(), 3);
+  }
+  function esc(s) {
+    return String(s).replace(/[&<>"]/g, function (c) {
+      return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c];
+    });
+  }
+  function describeCtx(c) {
+    var parts = [];
+    if (c && c.el) parts.push('el=' + (typeof c.el === 'string' ? c.el : (c.el.id || c.el.tagName)));
+    ['hidden','prop','oldValue','newValue','command','url','type','simulated','late','phase','status'].forEach(function (k) {
+      if (c && c[k] !== undefined) parts.push(k + '=' + (typeof c[k] === 'object' ? JSON.stringify(c[k]) : c[k]));
+    });
+    if (c && c.prevProps && c.nextProps) parts.push('props ' + JSON.stringify(c.prevProps) + ' → ' + JSON.stringify(c.nextProps));
+    return parts.join('  ');
+  }
+
+  function setBusy(on) {
+    $('live-dot').className = 'dot' + (on ? ' busy' : '');
+    $('live-text').textContent = on ? 'RUNNING' : 'READY';
+  }
+  function bump() { setBusy(true); clearTimeout(bump._t); bump._t = setTimeout(function () { setBusy(false); }, 450); }
+
+  function updateStats() {
+    $('s-total').textContent = total;
+    $('s-sync').textContent = counts.sync || 0;
+    $('s-deferred').textContent = counts.deferred || 0;
+    $('s-async').textContent = counts.async || 0;
+    $('s-ok').textContent = counts.complete || 0;
+    $('s-err').textContent = counts.error || 0;
+    $('s-tmo').textContent = counts.timeout || 0;
+    $('s-event').textContent = eventCount;
+  }
+
+  function renderRow(r) {
+    var div = document.createElement('div');
+    div.className = 'tl-row';
+    var note = ctxNotes.get(r.type) || '';
+    if (note) ctxNotes.delete(r.type);
+    var detail = [
+      'hookId: ' + r.hookId,
+      'kind: ' + r.kind,
+      'status: ' + r.status,
+      'cost: ' + r.cost.toFixed(3) + 'ms',
+      note ? 'ctx: ' + note : '',
+      r.error ? 'error: ' + r.error : ''
+    ].filter(Boolean).join('\n');
+    div.innerHTML =
+      '<span class="seq">' + String(r.seq).padStart(3, '0') + '</span>' +
+      '<span class="time">' + r.time + '</span>' +
+      '<span><span class="kind ' + r.kind + '">' + r.kind + '</span></span>' +
+      '<span class="type">' + esc(r.type) + '</span>' +
+      '<span class="cost">' + r.cost.toFixed(2) + 'ms</span>' +
+      '<span class="status ' + r.status + '">' + r.status + '</span>' +
+      '<span class="src">' + esc(r.source) + '</span>' +
+      '<div class="detail">' + esc(detail) + '</div>';
+    div.addEventListener('click', function () { div.classList.toggle('open'); });
+    return div;
+  }
+
+  function pushRow(rec) {
+    if (paused) return;
+    rows.push(rec);
+    if (rows.length > MAX) { rows.shift(); if ($('tl-body').firstChild) $('tl-body').removeChild($('tl-body').firstChild); }
+    $('tl-empty').style.display = 'none';
+    $('tl-body').appendChild(renderRow(rec));
+    var body = $('tl-body').parentNode;
+    body.scrollTop = body.scrollHeight;
+  }
+
+  // 受控实例：不自动 boot，完全掌握调度时序；捕获真实 metric / error / logger
+  var lc = createLC({
+    autoBoot: false,
+    ssr: false,
+    hookTimeout: 150,
+    domEvents: true,
+    onMetric: function (m) {
+      var kind = kindOf(m.type);
+      total++;
+      counts[kind] = (counts[kind] || 0) + 1;
+      counts[m.status] = (counts[m.status] || 0) + 1;
+      updateStats();
+      pushRow({
+        seq: ++seq, time: clock(), kind: kind, type: m.type,
+        hookId: m.hookId, cost: m.cost, status: m.status,
+        source: sourceFor(m.type), error: null
+      });
+    },
+    onError: function (err, p) {
+      if (p && p.type) ctxNotes.set(p.type, (ctxNotes.get(p.type) || '') + ' onError: ' + (err && err.message ? err.message : err));
+      pushRow({
+        seq: ++seq, time: clock(), kind: kindOf(p.type), type: (p.type || 'error') + '!',
+        hookId: p.hookId, cost: 0, status: 'error', source: 'onError',
+        error: (err && err.message) ? err.message : String(err)
+      });
+    },
+    logger: function (e) {
+      if (e && e.level === 'warn' && e.type) {
+        ctxNotes.set(e.type, (ctxNotes.get(e.type) || '') + ' warn: ' + e.message);
+      }
+    }
+  });
+  $('ver').textContent = 'v' + (lc.version || '--');
+
+  var sourceMap = {};
+  function sourceFor(type) { return sourceMap[type] || 'run'; }
+  function mark(type, src) { sourceMap[type] = src; }
+
+  // 事件桥接计数：每个 hook 执行后 emitBridgeEvent 派发一次 lc:* CustomEvent
+  ['ready','resourcesLoaded','visibilityChange','pageHide','pageRestore','beforeLeave','pageUnload',
+   'popoverOpen','popoverClose','dialogOpen','dialogClose','focusIn','propChanged',
+   'resized','idle','taskUserBlocking','taskBackground','mount','remount','unmount','update',
+   'demoSync','demoDeferred','demoAsync','orderDemo','demoOnce','errDemo','timeoutDemo','cleanupDemo'
+  ].forEach(function (t) {
+    document.addEventListener('lc:' + t, function () { eventCount++; updateStats(); }, true);
+  });
+
+  // 为所有内置类型注册探针，保证即使无业务 hook 也能产生一次可观测调度
+  Object.keys(KIND).forEach(function (type) {
+    lc.on(type, function (ctx) {
+      var d = describeCtx(ctx);
+      if (d) ctxNotes.set(type, (ctxNotes.get(type) ? ctxNotes.get(type) + ' | ' : '') + d);
+    }, { priority: 900 });
+  });
+
+  // ---------- 执行序列视图 ----------
+  var seqSteps = [];
+  function step(text, cls, tag) { seqSteps.push({ text: text, cls: cls || '', tag: tag || '' }); }
+  function showSequence(title, sub) {
+    $('seq-title').textContent = title;
+    $('seq-sub').textContent = sub;
+    $('seq-steps').innerHTML = seqSteps.map(function (s, i) {
+      return '<div class="step ' + s.cls + '"><span class="no">' + String(i + 1).padStart(2, '0') + '</span>' +
+        esc(s.text) + (s.tag ? '<span class="tag">' + esc(s.tag) + '</span>' : '') + '</div>';
+    }).join('');
+    var tab = document.querySelector('.tab[data-view="sequence"]');
+    tab.classList.add('hasnew');
+    setTimeout(function () { tab.classList.remove('hasnew'); }, 2500);
+  }
+  function switchView(name) {
+    document.querySelectorAll('.tab').forEach(function (t) { t.classList.toggle('active', t.dataset.view === name); });
+    document.querySelectorAll('.view').forEach(function (v) { v.classList.toggle('active', v.id === 'view-' + name); });
+  }
+  document.querySelectorAll('.tab').forEach(function (t) {
+    t.addEventListener('click', function () {
+      switchView(t.dataset.view);
+      t.classList.remove('hasnew');
+    });
+  });
+
+  // ---------- 01/03 通用触发按钮 ----------
+  document.querySelectorAll('button[data-run]').forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      var type = btn.getAttribute('data-run');
+      var ctx = {};
+      try { ctx = btn.getAttribute('data-ctx') ? JSON.parse(btn.getAttribute('data-ctx')) : {}; } catch (e) {}
+      mark(type, 'button');
+      bump();
+      Promise.resolve(lc.run(type, ctx)).catch(function () {});
+    });
+  });
+
+  // ---------- 02 元素生命周期：真实 DOM 插拔 ----------
+  var card = $('demo-card'), slot = $('slot');
+  var props = { v: 0 };
+  lc.element(card, {
+    create: function () { setElState('created (deferred)'); },
+    mount: function (c) {
+      setElState('mount → ' + c.state.status);
+      var timer = setTimeout(function () {}, 1000);
+      c.onCleanup(function () { clearTimeout(timer); });
+    },
+    update: function (c) { setElState('update → v' + c.nextProps.v); },
+    remount: function (c) { setElState('remount → ' + c.state.status); },
+    unmount: function (c) { setElState('unmount → ' + c.state.status); }
+  }, { context: { props: props } });
+
+  function setElState(s) {
+    $('el-state').textContent = s;
+    $('card-st').textContent = s.split(' ')[0];
+    mark('mount', 'element'); mark('remount', 'element');
+    mark('unmount', 'element'); mark('update', 'element'); mark('create', 'element');
+  }
+  function mounted() { return card.parentNode === slot; }
+  $('el-mount').addEventListener('click', function () {
+    if (!mounted()) { slot.classList.remove('empty'); card.style.display = ''; slot.appendChild(card); }
+    else setElState('already mounted');
+  });
+  $('el-update').addEventListener('click', function () {
+    if (!mounted()) { setElState('请先挂载'); return; }
+    var prev = props; props = { v: prev.v + 1 };
+    mark('update', 'contract');
+    lc.update(card, prev, props);
+  });
+  $('el-unmount').addEventListener('click', function () {
+    if (mounted()) { slot.removeChild(card); card.style.display = 'none'; slot.classList.add('empty'); }
+    else setElState('already unmounted');
+  });
+
+  // ---------- 04 调度机制演示 ----------
+  // A. 三种执行模式对比
+  lc.defineHook('demoSync', { kind: 'sync' });
+  lc.defineHook('demoDeferred', { kind: 'deferred' });
+  lc.defineHook('demoAsync', { kind: 'async', timeout: 600 });
+  lc.on('demoSync', function () { step('sync #1   立即执行（当前调用栈）', 'sync', 'sync'); }, { priority: 1 });
+  lc.on('demoSync', function () { step('sync #2   立即执行（当前调用栈）', 'sync', 'sync'); }, { priority: 2 });
+  lc.on('demoDeferred', function () {
+    step('deferred 同步部分立即执行', '', 'deferred');
+    return Promise.resolve().then(function () { step('deferred Promise 部分在微任务执行', 'micro', 'microtask'); });
+  });
+  lc.on('demoAsync', async function () {
+    step('async #1 开始，await 120ms', 'async', 'async');
+    await sleep(120);
+    step('async #1 结束', 'async', 'async');
+  });
+  lc.on('demoAsync', async function () {
+    step('async #2 开始（串行等待 #1 完成），await 80ms', 'async', 'async');
+    await sleep(80);
+    step('async #2 结束', 'async', 'async');
+  });
+  mark('demoSync', 'mode-demo'); mark('demoDeferred', 'mode-demo'); mark('demoAsync', 'mode-demo');
+  $('demo-modes').addEventListener('click', function () {
+    seqSteps = []; bump();
+    step('调用 lc.run("demoSync") → lc.run("demoDeferred") → lc.run("demoAsync")', '', 'order');
+    lc.run('demoSync');
+    lc.run('demoDeferred');
+    lc.run('demoAsync');
+    setTimeout(function () {
+      showSequence('执行模式对比 / sync · deferred · async', '真实执行顺序：同步栈 → 微任务 → 串行 await');
+    }, 260);
+  });
+
+  // B. 排序：priority 升序 + 父子深度（mount 父优先 / unmount 子优先）
+  lc.defineHook('orderDemo', { kind: 'sync' });
+  lc.on('orderDemo', function () { step('child  (parentId=root, priority=100)', 'sync', 'depth 1'); }, { parentId: 'root', ownerId: 'child', priority: 100 });
+  lc.on('orderDemo', function () { step('root   (ownerId=root, priority=100)', 'sync', 'depth 0'); }, { ownerId: 'root', priority: 100 });
+  lc.on('orderDemo', function () { step('late   (priority=200)', 'sync', 'priority 200'); }, { priority: 200 });
+  lc.on('orderDemo', function () { step('early  (priority=10)', 'sync', 'priority 10'); }, { priority: 10 });
+  mark('orderDemo', 'order-demo');
+  $('demo-order').addEventListener('click', function () {
+    seqSteps = []; bump();
+    step('排序规则：priority 升序 → 父子深度（down：父优先）→ 注册顺序', '', 'rule');
+    lc.run('orderDemo');
+    showSequence('排序 / priority + 父子深度', 'sortHooks：priority(10) → depth0 → depth1 → priority(200)');
+  });
+
+  // C. once
+  lc.defineHook('demoOnce', { kind: 'sync' });
+  var offOnce = null;
+  $('demo-once').addEventListener('click', function () {
+    seqSteps = []; bump();
+    if (offOnce) offOnce();
+    var hits = 0;
+    offOnce = lc.once('demoOnce', function () { hits++; step('once hook 执行（第 ' + hits + ' 次）', 'sync', 'once'); });
+    lc.run('demoOnce');
+    lc.run('demoOnce');
+    showSequence('once / 只执行一次', '连续 run 两次，allowOnce 过滤第二次，实际执行 ' + hits + ' 次');
+  });
+
+  // D. 错误隔离 + onError
+  lc.defineHook('errDemo', { kind: 'sync' });
+  var fail = true;
+  lc.on('errDemo', function () {
+    if (fail) throw new Error('模拟 hook 抛错');
+    step('hook #1 正常执行');
+  }, { priority: 1 });
+  lc.on('errDemo', function () { step('hook #2 未受影响，继续执行', 'sync', 'isolated'); }, { priority: 2 });
+  mark('errDemo', 'error-demo');
+  $('demo-error').addEventListener('click', function () {
+    seqSteps = []; bump(); fail = true;
+    step('hook #1 抛出 Error → handleError → onError', 'error', 'error');
+    lc.run('errDemo');
+    showSequence('错误隔离 / onError', '单个 hook 抛错不中断同类型后续 hook；非 fatal 时向外吞掉');
+  });
+
+  // E. 超时
+  lc.defineHook('timeoutDemo', { kind: 'async', timeout: 150 });
+  lc.on('timeoutDemo', async function () {
+    step('async hook 开始，await 320ms（超过 hookTimeout 150ms）', 'async', 'async');
+    await sleep(320);
+    step('await 完成，但已被 timeout 中止', 'error', 'aborted');
+  });
+  mark('timeoutDemo', 'timeout-demo');
+  $('demo-timeout').addEventListener('click', function () {
+    seqSteps = []; bump();
+    step('hookTimeout=150ms，withTimeout 触发 timeout', '', 'rule');
+    lc.run('timeoutDemo').catch(function () {});
+    setTimeout(function () {
+      showSequence('async 超时 / timeout', 'status 记为 timeout，ctx.signal.reason = "timeout"，并触发 onError');
+    }, 380);
+  });
+
+  // F. onCleanup 逆序清理
+  lc.defineHook('cleanupDemo', { kind: 'sync' });
+  lc.on('cleanupDemo', function (ctx) {
+    step('hook body 执行', 'sync', 'body');
+    ctx.onCleanup(function () { step('cleanup #1 执行（后注册先执行）', '', 'cleanup'); });
+    ctx.onCleanup(function () { step('cleanup #2 执行', '', 'cleanup'); });
+  });
+  mark('cleanupDemo', 'cleanup-demo');
+  $('demo-cleanup').addEventListener('click', function () {
+    seqSteps = []; bump();
+    lc.run('cleanupDemo');
+    showSequence('onCleanup / 逆序清理', 'hook 结束后 ctx.signal 被 abort，cleanups 按 LIFO 逆序执行');
+  });
+
+  // G. 事件桥接概览
+  $('demo-bridge').addEventListener('click', function () {
+    seqSteps = [];
+    step('lc:* CustomEvent 计数：' + eventCount, '', 'bridge');
+    step('domEvents=true，eventPrefix="lc:"，除 simulate 外每次 hook 执行都会派发', '', 'rule');
+    step('监听方式：document.addEventListener("lc:mount", e => e.detail)', '', 'hint');
+    showSequence('事件桥接 / lc:*', '桥接层把 hook 调度同步为 DOM CustomEvent，detail 为 ctx');
+  });
+
+  // 控件
+  $('btn-pause').addEventListener('click', function () {
+    paused = !paused;
+    this.textContent = paused ? '继续' : '暂停';
+    setBusy(false);
+  });
+  $('btn-clear').addEventListener('click', function () {
+    rows = []; total = 0; counts = {}; eventCount = 0;
+    $('tl-body').innerHTML = '';
+    $('tl-empty').style.display = '';
+    updateStats();
+  });
+
+  // 启动：模拟 boot 的 ready 调度
+  mark('ready', 'boot');
+  bump();
+  lc.runSync('ready', { phase: 'ready', boot: true });
+})();
+</script>
+</body>
+</html>
