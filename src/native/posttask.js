@@ -6,6 +6,15 @@ const TYPE_MAP = {
   background: 'taskBackground',
 };
 
+function abortError(reason) {
+  const message = 'The operation was aborted.';
+  if (typeof DOMException === 'function') return new DOMException(message, 'AbortError');
+  const err = new Error(message);
+  err.name = 'AbortError';
+  if (reason !== undefined) err.reason = reason;
+  return err;
+}
+
 /**
  * 调度异步任务。
  * @param {object} lc 生命周期实例
@@ -17,34 +26,56 @@ export function postTask(lc, fn, priority = 'user-visible') {
   const type = TYPE_MAP[priority] ?? 'taskUserVisible';
   const scheduler =
     globalThis.scheduler ?? (typeof window !== 'undefined' ? window.scheduler : undefined);
+  const controller = new AbortController();
+  lc.scope().onCleanup(() => controller.abort());
+  const signal = controller.signal;
 
   if (scheduler && typeof scheduler.postTask === 'function') {
-    const controller = new AbortController();
-    lc.scope().onCleanup(() => controller.abort());
     return scheduler.postTask(
       (arg) => {
         lc.run(type, { arg, priority, raw: arg });
         return fn(arg);
       },
-      { priority, signal: controller.signal },
+      { priority, signal },
     );
   }
 
-  const schedule =
-    priority === 'user-blocking'
-      ? (cb) => queueMicrotask(cb)
-      : priority === 'background'
-        ? (cb) => globalThis.setTimeout(cb, 0)
-        : (cb) => Promise.resolve().then(cb);
-
+  // 回退实现与原生 scheduler.postTask 语义对齐：尊重 signal、使用宏任务而非微任务
   return new Promise((resolve, reject) => {
-    schedule(() => {
+    if (signal.aborted) {
+      reject(abortError(signal.reason));
+      return;
+    }
+    let settled = false;
+    let cancel = () => {};
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cancel();
+      cleanup();
+      reject(abortError(signal.reason));
+    };
+    const run = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       try {
         lc.run(type, { priority, raw: undefined });
         Promise.resolve(fn()).then(resolve, reject);
       } catch (err) {
         reject(err);
       }
-    });
+    };
+    if (priority === 'background' && typeof globalThis.requestIdleCallback === 'function') {
+      const id = globalThis.requestIdleCallback(run, { timeout: 100 });
+      cancel = () => {
+        if (typeof globalThis.cancelIdleCallback === 'function') globalThis.cancelIdleCallback(id);
+      };
+    } else {
+      const id = globalThis.setTimeout(run, 0);
+      cancel = () => globalThis.clearTimeout(id);
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
   });
 }

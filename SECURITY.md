@@ -7,7 +7,7 @@
 ## 上报方式
 
 请不要通过公开 Issue 上报安全问题。使用 GitHub 仓库的
-[Security Advisories](https://github.com/vinaweb/lifecycle-kit/security/advisories/new)
+[Security Advisories](https://github.com/VilinkoStudio/vinaweb-life-cycle-kit/security/advisories/new)
 私下提交，或联系维护者。
 
 请提供：

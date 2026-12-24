@@ -5,6 +5,15 @@ import { managedSetTimeout, managedSetInterval } from './timers.js';
 import { addManagedListener } from './listeners.js';
 import { managedFetch } from './requests.js';
 
+function abortError(reason) {
+  const message = 'The operation was aborted.';
+  if (typeof DOMException === 'function') return new DOMException(message, 'AbortError');
+  const err = new Error(message);
+  err.name = 'AbortError';
+  if (reason !== undefined) err.reason = reason;
+  return err;
+}
+
 /**
  * 创建一个副作用作用域。
  * @param {object} lc 生命周期实例
@@ -106,17 +115,60 @@ export function createScope(lc, parent = null) {
       if (scheduler && typeof scheduler.postTask === 'function') {
         return scheduler.postTask(fn, { priority, signal: controller.signal });
       }
+      // 回退实现与原生 scheduler.postTask 语义对齐：
+      // 1) 尊重 signal，取消未执行任务并以 AbortError 拒绝；
+      // 2) 统一使用宏任务（background 可用时走 idle 回调），
+      //    避免 user-blocking 用微任务导致与原生 task 级调度顺序不一致。
       return new Promise((resolve, reject) => {
+        const signal = controller.signal;
+        if (signal.aborted) {
+          reject(abortError(signal.reason));
+          return;
+        }
+        let settled = false;
+        let cancel = () => {};
+        const cleanup = () => signal.removeEventListener('abort', onAbort);
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          cleanup();
+          reject(abortError(signal.reason));
+        };
         const run = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           try {
             resolve(fn());
           } catch (err) {
             reject(err);
           }
         };
-        if (priority === 'user-blocking') queueMicrotask(run);
-        else if (priority === 'background') globalThis.setTimeout(run, 0);
-        else Promise.resolve().then(run);
+        const ric =
+          priority === 'background'
+            ? typeof globalThis.requestIdleCallback === 'function'
+              ? globalThis.requestIdleCallback.bind(globalThis)
+              : typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function'
+                ? window.requestIdleCallback.bind(window)
+                : null
+            : null;
+        if (ric) {
+          const id = ric(run, { timeout: 100 });
+          cancel = () => {
+            const cic =
+              typeof globalThis.cancelIdleCallback === 'function'
+                ? globalThis.cancelIdleCallback.bind(globalThis)
+                : typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function'
+                  ? window.cancelIdleCallback.bind(window)
+                  : null;
+            if (cic) cic(id);
+          };
+        } else {
+          const id = globalThis.setTimeout(run, 0);
+          cancel = () => globalThis.clearTimeout(id);
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
       });
     },
 
@@ -130,13 +182,22 @@ export function createScope(lc, parent = null) {
       return child;
     },
 
+    /**
+     * 释放作用域资源。即使某个子作用域或清理项抛错也会继续清理其余资源，
+     * 但会把所有清理错误汇总返回（空数组表示全部成功），避免异常被静默掩盖；
+     * 子作用域的错误已由其自身上报，父作用域仅收集不重复上报。
+     * @returns {unknown[]} 清理过程中发生的错误列表
+     */
     dispose() {
-      if (disposed) return;
+      if (disposed) return [];
       disposed = true;
+      const errors = [];
       for (const child of children) {
         try {
-          child.dispose();
+          const childErrors = child.dispose();
+          if (Array.isArray(childErrors)) errors.push(...childErrors);
         } catch (err) {
+          errors.push(err);
           handleError(err, { type: 'cleanup', lc });
         }
       }
@@ -144,6 +205,7 @@ export function createScope(lc, parent = null) {
       try {
         controller.abort();
       } catch (err) {
+        errors.push(err);
         handleError(err, { type: 'cleanup', lc });
       }
       const list = cleanups.slice().reverse();
@@ -152,9 +214,11 @@ export function createScope(lc, parent = null) {
         try {
           fn();
         } catch (err) {
+          errors.push(err);
           handleError(err, { type: 'cleanup', lc });
         }
       }
+      return errors;
     },
   };
 

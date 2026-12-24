@@ -85,17 +85,21 @@ test('sanitizeHTML 移除危险协议与可执行标签', () => {
 });
 
 test('ready 支持 async 函数并在完成后收敛 signal', async () => {
-  const win = makeDOM();
+  makeDOM();
   let completed = false;
-  let aborted = false;
+  let abortedDuringHook = null;
+  let signalRef = null;
   const lc = createLifecycle({ autoBoot: false, ssr: false });
   lc.on('ready', async ({ signal }) => {
+    signalRef = signal;
     await Promise.resolve();
     completed = true;
-    aborted = signal.aborted;
+    abortedDuringHook = signal.aborted;
   });
   lc.runSync('ready');
+  assert.equal(signalRef.aborted, false);
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(completed, true);
-  assert.equal(aborted, true);
+  assert.equal(abortedDuringHook, false);
+  assert.equal(signalRef.aborted, true);
 });

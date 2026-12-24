@@ -56,6 +56,8 @@ export interface LifecycleOptions {
   ssr?: boolean;
   autoBoot?: boolean;
   hookTimeout?: number;
+  /** 单个实例错误队列保留上限，默认 100，超出后丢弃最旧错误以防内存泄漏。 */
+  maxErrors?: number;
   domEvents?: boolean;
   eventPrefix?: string;
   trustedTypes?: 'auto' | boolean | 'strict' | 'off';
@@ -92,7 +94,8 @@ export interface Scope {
   requestIdleCallback(fn: (deadline: IdleDeadline) => void, options?: { timeout?: number }): number;
   postTask<T>(fn: () => T, priority?: 'user-blocking' | 'user-visible' | 'background'): Promise<T>;
   createChild(): Scope;
-  dispose(): void;
+  /** 释放作用域资源，返回清理期间发生的错误列表（空数组表示全部成功）。 */
+  dispose(): unknown[];
 }
 
 export interface SafeWriteOptions {

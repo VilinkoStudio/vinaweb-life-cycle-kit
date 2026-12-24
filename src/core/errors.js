@@ -3,10 +3,28 @@ import { configureMetrics } from './metrics.js';
 
 let defaultOptions = {};
 let defaultConfigured = false;
+/** 错误队列默认保留上限，避免长期运行或高频报错时无界增长导致内存泄漏。 */
+export const DEFAULT_MAX_ERRORS = 100;
 /** 无实例时的默认错误队列（向后兼容导出）。 */
 export const reportQueue = [];
 /** 按 lifecycle 实例隔离的错误队列，使用 WeakMap 避免持有实例引用。 */
 const instanceQueues = new WeakMap();
+
+function limitFor(options) {
+  const value = options?.maxErrors;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+    return Math.floor(value);
+  }
+  return DEFAULT_MAX_ERRORS;
+}
+
+function appendError(queue, payload, max) {
+  queue.push(payload);
+  if (queue.length > max) {
+    // 丢弃最旧的错误，保留最近 max 条，避免 error/element 等引用长期滞留
+    queue.splice(0, queue.length - max);
+  }
+}
 
 /**
  * 配置兜底错误处理选项；仅首次生效，避免后创建的实例覆盖前一个实例的默认配置。
@@ -53,8 +71,8 @@ export function handleError(err, ctx) {
     fatal: !!ctx.fatal,
     error: err,
   };
-  // 按实例隔离记录，避免多个 lifecycle 实例的错误混入同一队列
-  queueFor(ctx.lc).push(payload);
+  // 按实例隔离记录，并有界裁剪，避免多个 lifecycle 实例的错误混入同一队列或无限增长
+  appendError(queueFor(ctx.lc), payload, limitFor(options));
   if (typeof options.onError === 'function') {
     options.onError(err, payload);
   }

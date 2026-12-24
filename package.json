@@ -7,11 +7,11 @@
   "author": "VinaWeb",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/vinaweb/lifecycle-kit.git"
+    "url": "git+https://github.com/VilinkoStudio/vinaweb-life-cycle-kit.git"
   },
-  "homepage": "https://github.com/vinaweb/lifecycle-kit#readme",
+  "homepage": "https://github.com/VilinkoStudio/vinaweb-life-cycle-kit#readme",
   "bugs": {
-    "url": "https://github.com/vinaweb/lifecycle-kit/issues"
+    "url": "https://github.com/VilinkoStudio/vinaweb-life-cycle-kit/issues"
   },
   "keywords": [
     "lifecycle",
@@ -53,7 +53,7 @@
   "scripts": {
     "build": "rollup -c",
     "test": "node --test test",
-    "typecheck": "tsc --noEmit types/index.d.ts",
+    "typecheck": "tsc -p tsconfig.types.json",
     "dev": "rollup -c -w",
     "prepublishOnly": "npm run build && npm run typecheck && npm test"
   },

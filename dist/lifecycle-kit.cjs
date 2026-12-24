@@ -193,24 +193,49 @@ function sortHooks(hooks, typeOrDirection = 'down') {
     else owners.set(ownerId, [hook]);
   }
 
-  const depthCache = new Map();
-  function depthOf(hook, seen = new Set()) {
-    if (depthCache.has(hook)) return depthCache.get(hook);
+  // 迭代式深度计算：显式栈 + 三色标记（1=访问中，2=已完成），
+  // 避免长父子链递归导致栈溢出，并用 scheduled 去重消除重复入栈与 per-call Set 分配。
+  // 每个节点只展开一次，整体复杂度 O(V+E)，遇环自动跳过环边。
+  const depths = new Map();
+  const color = new Map();
+  const scheduled = new Set();
+
+  function parentsOf(hook) {
     const parentId = hook.options?.parentId;
-    if (parentId === undefined || parentId === null) return 0;
-    const parents = owners.get(parentId);
-    if (!parents || !parents.length || seen.has(hook)) return 0;
-    seen.add(hook);
-    let depth = 0;
-    for (const parent of parents) {
-      if (parent === hook) continue;
-      depth = Math.max(depth, depthOf(parent, new Set(seen)) + 1);
-    }
-    depthCache.set(hook, depth);
-    return depth;
+    if (parentId === undefined || parentId === null) return [];
+    return owners.get(parentId) ?? [];
   }
 
-  const indexed = list.map((hook, index) => ({ hook, index, depth: depthOf(hook) }));
+  for (const root of list) {
+    if (color.get(root) === 2) continue;
+    scheduled.add(root);
+    const stack = [{ node: root, expanded: false }];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      const node = frame.node;
+      if (frame.expanded) {
+        let depth = 0;
+        for (const parent of parentsOf(node)) {
+          if (parent === node || color.get(parent) !== 2) continue;
+          depth = Math.max(depth, (depths.get(parent) ?? 0) + 1);
+        }
+        depths.set(node, depth);
+        color.set(node, 2);
+        stack.pop();
+        continue;
+      }
+      frame.expanded = true;
+      color.set(node, 1);
+      for (const parent of parentsOf(node)) {
+        if (parent === node || scheduled.has(parent)) continue;
+        // 已在栈上的节点（color === 1）为环边，跳过；scheduled 去重避免重复展开
+        scheduled.add(parent);
+        stack.push({ node: parent, expanded: false });
+      }
+    }
+  }
+
+  const indexed = list.map((hook, index) => ({ hook, index, depth: depths.get(hook) ?? 0 }));
   indexed.sort((a, b) => {
     const pa = a.hook.options?.priority ?? 100;
     const pb = b.hook.options?.priority ?? 100;
@@ -318,10 +343,28 @@ function emitMetric(metric) {
 
 let defaultOptions = {};
 let defaultConfigured = false;
+/** 错误队列默认保留上限，避免长期运行或高频报错时无界增长导致内存泄漏。 */
+const DEFAULT_MAX_ERRORS = 100;
 /** 无实例时的默认错误队列（向后兼容导出）。 */
 const reportQueue = [];
 /** 按 lifecycle 实例隔离的错误队列，使用 WeakMap 避免持有实例引用。 */
 const instanceQueues = new WeakMap();
+
+function limitFor(options) {
+  const value = options?.maxErrors;
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 1) {
+    return Math.floor(value);
+  }
+  return DEFAULT_MAX_ERRORS;
+}
+
+function appendError(queue, payload, max) {
+  queue.push(payload);
+  if (queue.length > max) {
+    // 丢弃最旧的错误，保留最近 max 条，避免 error/element 等引用长期滞留
+    queue.splice(0, queue.length - max);
+  }
+}
 
 /**
  * 配置兜底错误处理选项；仅首次生效，避免后创建的实例覆盖前一个实例的默认配置。
@@ -364,8 +407,8 @@ function handleError(err, ctx) {
     fatal: !!ctx.fatal,
     error: err,
   };
-  // 按实例隔离记录，避免多个 lifecycle 实例的错误混入同一队列
-  queueFor(ctx.lc).push(payload);
+  // 按实例隔离记录，并有界裁剪，避免多个 lifecycle 实例的错误混入同一队列或无限增长
+  appendError(queueFor(ctx.lc), payload, limitFor(options));
   if (typeof options.onError === 'function') {
     options.onError(err, payload);
   }
@@ -692,11 +735,7 @@ function createScheduler(registry, options = {}) {
       }
       const end = now();
       metric(hook, start, end, failed ? 'error' : 'complete');
-      if (
-        result !== null &&
-        (typeof result === 'object' || typeof result === 'function') &&
-        typeof result.then === 'function'
-      ) {
+      if (isPromise(result)) {
         // 允许 sync hook 执行异步逻辑；同步部分立即执行，Promise settle 后再收敛 signal 与清理
         Promise.resolve(result).then(
           () => finish('complete'),
@@ -709,7 +748,6 @@ function createScheduler(registry, options = {}) {
         finish('complete');
         results.push(result);
       }
-      if (!failed) finish('complete');
       emitBridgeEvent(lc, type, context);
     }
     return results;
@@ -958,6 +996,15 @@ function managedFetch(scope, url, options = {}) {
 // 职责：副作用作用域
 
 
+function abortError(reason) {
+  const message = 'The operation was aborted.';
+  if (typeof DOMException === 'function') return new DOMException(message, 'AbortError');
+  const err = new Error(message);
+  err.name = 'AbortError';
+  if (reason !== undefined) err.reason = reason;
+  return err;
+}
+
 /**
  * 创建一个副作用作用域。
  * @param {object} lc 生命周期实例
@@ -1059,17 +1106,60 @@ function createScope(lc, parent = null) {
       if (scheduler && typeof scheduler.postTask === 'function') {
         return scheduler.postTask(fn, { priority, signal: controller.signal });
       }
+      // 回退实现与原生 scheduler.postTask 语义对齐：
+      // 1) 尊重 signal，取消未执行任务并以 AbortError 拒绝；
+      // 2) 统一使用宏任务（background 可用时走 idle 回调），
+      //    避免 user-blocking 用微任务导致与原生 task 级调度顺序不一致。
       return new Promise((resolve, reject) => {
+        const signal = controller.signal;
+        if (signal.aborted) {
+          reject(abortError(signal.reason));
+          return;
+        }
+        let settled = false;
+        let cancel = () => {};
+        const cleanup = () => signal.removeEventListener('abort', onAbort);
+        const onAbort = () => {
+          if (settled) return;
+          settled = true;
+          cancel();
+          cleanup();
+          reject(abortError(signal.reason));
+        };
         const run = () => {
+          if (settled) return;
+          settled = true;
+          cleanup();
           try {
             resolve(fn());
           } catch (err) {
             reject(err);
           }
         };
-        if (priority === 'user-blocking') queueMicrotask(run);
-        else if (priority === 'background') globalThis.setTimeout(run, 0);
-        else Promise.resolve().then(run);
+        const ric =
+          priority === 'background'
+            ? typeof globalThis.requestIdleCallback === 'function'
+              ? globalThis.requestIdleCallback.bind(globalThis)
+              : typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function'
+                ? window.requestIdleCallback.bind(window)
+                : null
+            : null;
+        if (ric) {
+          const id = ric(run, { timeout: 100 });
+          cancel = () => {
+            const cic =
+              typeof globalThis.cancelIdleCallback === 'function'
+                ? globalThis.cancelIdleCallback.bind(globalThis)
+                : typeof window !== 'undefined' && typeof window.cancelIdleCallback === 'function'
+                  ? window.cancelIdleCallback.bind(window)
+                  : null;
+            if (cic) cic(id);
+          };
+        } else {
+          const id = globalThis.setTimeout(run, 0);
+          cancel = () => globalThis.clearTimeout(id);
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
       });
     },
 
@@ -1083,13 +1173,22 @@ function createScope(lc, parent = null) {
       return child;
     },
 
+    /**
+     * 释放作用域资源。即使某个子作用域或清理项抛错也会继续清理其余资源，
+     * 但会把所有清理错误汇总返回（空数组表示全部成功），避免异常被静默掩盖；
+     * 子作用域的错误已由其自身上报，父作用域仅收集不重复上报。
+     * @returns {unknown[]} 清理过程中发生的错误列表
+     */
     dispose() {
-      if (disposed) return;
+      if (disposed) return [];
       disposed = true;
+      const errors = [];
       for (const child of children) {
         try {
-          child.dispose();
+          const childErrors = child.dispose();
+          if (Array.isArray(childErrors)) errors.push(...childErrors);
         } catch (err) {
+          errors.push(err);
           handleError(err, { type: 'cleanup', lc });
         }
       }
@@ -1097,6 +1196,7 @@ function createScope(lc, parent = null) {
       try {
         controller.abort();
       } catch (err) {
+        errors.push(err);
         handleError(err, { type: 'cleanup', lc });
       }
       const list = cleanups.slice().reverse();
@@ -1105,9 +1205,11 @@ function createScope(lc, parent = null) {
         try {
           fn();
         } catch (err) {
+          errors.push(err);
           handleError(err, { type: 'cleanup', lc });
         }
       }
+      return errors;
     },
   };
 

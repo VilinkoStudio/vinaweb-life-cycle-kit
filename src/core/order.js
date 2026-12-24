@@ -33,24 +33,49 @@ export function sortHooks(hooks, typeOrDirection = 'down') {
     else owners.set(ownerId, [hook]);
   }
 
-  const depthCache = new Map();
-  function depthOf(hook, seen = new Set()) {
-    if (depthCache.has(hook)) return depthCache.get(hook);
+  // 迭代式深度计算：显式栈 + 三色标记（1=访问中，2=已完成），
+  // 避免长父子链递归导致栈溢出，并用 scheduled 去重消除重复入栈与 per-call Set 分配。
+  // 每个节点只展开一次，整体复杂度 O(V+E)，遇环自动跳过环边。
+  const depths = new Map();
+  const color = new Map();
+  const scheduled = new Set();
+
+  function parentsOf(hook) {
     const parentId = hook.options?.parentId;
-    if (parentId === undefined || parentId === null) return 0;
-    const parents = owners.get(parentId);
-    if (!parents || !parents.length || seen.has(hook)) return 0;
-    seen.add(hook);
-    let depth = 0;
-    for (const parent of parents) {
-      if (parent === hook) continue;
-      depth = Math.max(depth, depthOf(parent, new Set(seen)) + 1);
-    }
-    depthCache.set(hook, depth);
-    return depth;
+    if (parentId === undefined || parentId === null) return [];
+    return owners.get(parentId) ?? [];
   }
 
-  const indexed = list.map((hook, index) => ({ hook, index, depth: depthOf(hook) }));
+  for (const root of list) {
+    if (color.get(root) === 2) continue;
+    scheduled.add(root);
+    const stack = [{ node: root, expanded: false }];
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      const node = frame.node;
+      if (frame.expanded) {
+        let depth = 0;
+        for (const parent of parentsOf(node)) {
+          if (parent === node || color.get(parent) !== 2) continue;
+          depth = Math.max(depth, (depths.get(parent) ?? 0) + 1);
+        }
+        depths.set(node, depth);
+        color.set(node, 2);
+        stack.pop();
+        continue;
+      }
+      frame.expanded = true;
+      color.set(node, 1);
+      for (const parent of parentsOf(node)) {
+        if (parent === node || scheduled.has(parent)) continue;
+        // 已在栈上的节点（color === 1）为环边，跳过；scheduled 去重避免重复展开
+        scheduled.add(parent);
+        stack.push({ node: parent, expanded: false });
+      }
+    }
+  }
+
+  const indexed = list.map((hook, index) => ({ hook, index, depth: depths.get(hook) ?? 0 }));
   indexed.sort((a, b) => {
     const pa = a.hook.options?.priority ?? 100;
     const pb = b.hook.options?.priority ?? 100;

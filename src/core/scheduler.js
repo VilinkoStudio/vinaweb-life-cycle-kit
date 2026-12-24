@@ -18,18 +18,21 @@ import {
 } from './symbols.js';
 
 /**
- * 判断函数是否 async 函数。
+ * 静态判断函数是否为原生 async 函数。
+ * 仅作提示用途，不依赖源码文本（转译/bind/Proxy 会破坏函数 toString 与 constructor），
+ * 调度期以调用结果是否 thenable（isPromise）为准，从而可靠覆盖所有异步形态。
  * @param {*} fn 目标
- * @returns {boolean} 是否 async
+ * @returns {boolean} 是否原生 async 函数
  */
 export function isAsyncFunction(fn) {
   if (typeof fn !== 'function') return false;
-  if (fn.constructor?.name === 'AsyncFunction') return true;
   try {
-    return /^\s*async\b/.test(Function.prototype.toString.call(fn));
+    if (Object.prototype.toString.call(fn) === '[object AsyncFunction]') return true;
   } catch {
-    return false;
+    // 某些宿主对象不可读取，忽略
   }
+  const ctor = fn.constructor;
+  return typeof ctor === 'function' && ctor.name === 'AsyncFunction';
 }
 
 /**
@@ -184,11 +187,7 @@ export function createScheduler(registry, options = {}) {
       }
       const end = now();
       metric(hook, start, end, failed ? 'error' : 'complete');
-      if (
-        result !== null &&
-        (typeof result === 'object' || typeof result === 'function') &&
-        typeof result.then === 'function'
-      ) {
+      if (isPromise(result)) {
         // 允许 sync hook 执行异步逻辑；同步部分立即执行，Promise settle 后再收敛 signal 与清理
         Promise.resolve(result).then(
           () => finish('complete'),
@@ -201,7 +200,6 @@ export function createScheduler(registry, options = {}) {
         finish('complete');
         results.push(result);
       }
-      if (!failed) finish('complete');
       emitBridgeEvent(lc, type, context);
     }
     return results;
