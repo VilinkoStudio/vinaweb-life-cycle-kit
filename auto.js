@@ -268,58 +268,22 @@ var LifecycleKit = (function () {
     return true;
   }
 
-  // 职责：错误捕获与上报
-
-  let defaultOptions$1 = {};
-
-  /**
-   * 配置默认错误处理选项。
-   * @param {object} options 生命周期 options
-   * @returns {void}
-   */
-  function configureErrors(options) {
-    defaultOptions$1 = options || {};
-  }
-
-  /**
-   * 处理 hook 错误。
-   * @param {unknown} err 错误
-   * @param {{ type?: string, hookId?: number, element?: Element, meta?: object, fatal?: boolean, lc?: object }} [ctx] 上下文
-   * @returns {void}
-   */
-  function handleError(err, ctx = {}) {
-    const options = ctx.lc?.options ?? ctx.options ?? defaultOptions$1;
-    const payload = {
-      type: ctx.type,
-      hookId: ctx.hookId,
-      element: ctx.element ?? ctx.el,
-      meta: ctx.meta,
-      fatal: !!ctx.fatal,
-      error: err,
-    };
-    if (options && typeof options.onError === 'function') {
-      try {
-        options.onError(err, payload);
-      } catch (onErrorErr) {
-        if (options.debug && typeof console !== 'undefined') {
-          console.error('[lifecycle-kit] onError threw', onErrorErr);
-        }
-      }
-    }
-    if (ctx.fatal) throw err;
-  }
-
   // 职责：hook 耗时打点
 
-  let defaultOptions = {};
+  let defaultOptions$1 = {};
+  let defaultConfigured$1 = false;
 
   /**
-   * 配置默认打点选项。
+   * 配置兜底打点选项；仅首次生效，避免后创建的实例覆盖前一个实例的默认配置。
+   * 各实例通过自身的 options 隔离，互不干扰。
    * @param {object} options 生命周期 options
    * @returns {void}
    */
   function configureMetrics(options) {
-    defaultOptions = options || {};
+    if (!defaultConfigured$1) {
+      defaultOptions$1 = options || {};
+      defaultConfigured$1 = true;
+    }
   }
 
   /**
@@ -328,7 +292,7 @@ var LifecycleKit = (function () {
    * @returns {void}
    */
   function emitMetric(metric) {
-    const options = metric.lc?.options ?? metric.options ?? defaultOptions;
+    const options = metric.lc?.options ?? metric.options ?? defaultOptions$1;
     const { lc, options: _options, ...payload } = metric;
     if (typeof options.onMetric === 'function') {
       try {
@@ -348,6 +312,72 @@ var LifecycleKit = (function () {
         },
       ]);
     }
+  }
+
+  // 职责：错误收集与上报（按实例隔离，避免多实例互相污染）
+
+  let defaultOptions = {};
+  let defaultConfigured = false;
+  /** 无实例时的默认错误队列（向后兼容导出）。 */
+  const reportQueue = [];
+  /** 按 lifecycle 实例隔离的错误队列，使用 WeakMap 避免持有实例引用。 */
+  const instanceQueues = new WeakMap();
+
+  /**
+   * 配置兜底错误处理选项；仅首次生效，避免后创建的实例覆盖前一个实例的默认配置。
+   * 各实例通过自身的 options 隔离，互不干扰。
+   */
+  function configureErrors(options) {
+    if (!defaultConfigured) {
+      defaultOptions = options || {};
+      defaultConfigured = true;
+    }
+  }
+
+  function queueFor(lc) {
+    if (!lc || typeof lc !== 'object') return reportQueue;
+    let q = instanceQueues.get(lc);
+    if (!q) {
+      q = [];
+      instanceQueues.set(lc, q);
+    }
+    return q;
+  }
+
+  function clearReportQueue(lc) {
+    if (lc && typeof lc === 'object') {
+      const q = instanceQueues.get(lc);
+      if (q) q.length = 0;
+      return;
+    }
+    reportQueue.length = 0;
+  }
+
+  function handleError(err, ctx) {
+    ctx = ctx || {};
+    const options = ctx.lc?.options ?? ctx.options ?? defaultOptions;
+    const payload = {
+      type: ctx.type,
+      hookId: ctx.hookId,
+      element: ctx.element,
+      meta: ctx.meta,
+      fatal: !!ctx.fatal,
+      error: err,
+    };
+    // 按实例隔离记录，避免多个 lifecycle 实例的错误混入同一队列
+    queueFor(ctx.lc).push(payload);
+    if (typeof options.onError === 'function') {
+      options.onError(err, payload);
+    }
+    // 未配置 onError 时至少告警，避免错误被完全静默；debug 模式下输出完整信息
+    else if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      if (options.debug && typeof console.error === 'function') {
+        console.error('[lifecycle-kit] hook error', payload);
+      } else {
+        console.warn('[lifecycle-kit] hook error (no onError configured):', payload.type || 'unknown', err);
+      }
+    }
+    if (ctx.fatal) throw err;
   }
 
   // 职责：日志工具
@@ -511,21 +541,6 @@ var LifecycleKit = (function () {
 
 
   /**
-   * 判断函数是否 async 函数。
-   * @param {*} fn 目标
-   * @returns {boolean} 是否 async
-   */
-  function isAsyncFunction(fn) {
-    if (typeof fn !== 'function') return false;
-    if (fn.constructor?.name === 'AsyncFunction') return true;
-    try {
-      return /^\s*async\b/.test(Function.prototype.toString.call(fn));
-    } catch {
-      return false;
-    }
-  }
-
-  /**
    * 判断值是否 thenable。
    * @param {*} value 值
    * @returns {boolean} 是否 Promise-like
@@ -664,13 +679,6 @@ var LifecycleKit = (function () {
       if (!hooks.length) emitBridgeEvent(lc, type, context);
       for (const hook of hooks) {
         if (!allowOnce(hook, context)) continue;
-        if (isAsyncFunction(hook.fn)) {
-          logger.warn(`同步 hook "${type}" 不能是 async 函数，已跳过`, {
-            type,
-            hookId: hook.id,
-          });
-          continue;
-        }
         const start = now();
         const { hookContext, finish } = createHookContext(context);
         let result;
@@ -689,15 +697,16 @@ var LifecycleKit = (function () {
           (typeof result === 'object' || typeof result === 'function') &&
           typeof result.then === 'function'
         ) {
-          logger.warn(`同步 hook "${type}" 返回了 Promise，结果被忽略`, {
-            type,
-            hookId: hook.id,
-          });
-          try {
-            result.catch?.((err) => report(hook, hookContext, err));
-          } catch {
-          }
+          // 允许 sync hook 执行异步逻辑；同步部分立即执行，Promise settle 后再收敛 signal 与清理
+          Promise.resolve(result).then(
+            () => finish('complete'),
+            (err) => {
+              finish('error');
+              report(hook, hookContext, err);
+            },
+          );
         } else if (!failed) {
+          finish('complete');
           results.push(result);
         }
         if (!failed) finish('complete');
@@ -851,6 +860,19 @@ var LifecycleKit = (function () {
     }
 
     return { run, runSync, runAsync, sortHooks: sortHooks$1, collect };
+  }
+
+  // 职责：以弱映射保存 lifecycle 实例的私有内部引用，避免在公共对象上暴露下划线属性。
+  const store = new WeakMap();
+
+  /** 关联实例与内部依赖（registry / scheduler / logger）。 */
+  function setInternals(lc, internals) {
+    if (lc && typeof lc === 'object') store.set(lc, internals);
+  }
+
+  /** 获取实例内部依赖；非 lifecycle 实例返回 undefined。 */
+  function getInternals(lc) {
+    return lc && typeof lc === 'object' ? store.get(lc) : undefined;
   }
 
   // 职责：托管定时器
@@ -1197,7 +1219,7 @@ var LifecycleKit = (function () {
     function registerRecordHooks(record) {
       for (const [type, fns] of record.hookFns) {
         for (const fn of fns) {
-          const id = lc._registry.add(type, fn, {
+          const id = getInternals(lc).registry.add(type, fn, {
             ...record.options,
             _element: record.el,
           });
@@ -1208,7 +1230,7 @@ var LifecycleKit = (function () {
 
     function unregisterRecordHooks(record) {
       for (const { type, id } of record.hookIds) {
-        lc._registry.remove(type, id);
+        getInternals(lc).registry.remove(type, id);
       }
       record.hookIds = [];
     }
@@ -1233,7 +1255,7 @@ var LifecycleKit = (function () {
             transition(record.el, ElemStatus.UNMOUNTED);
           }
           getState(record.el).cancelled = true;
-          lc._scheduler.run('unmount', {
+          getInternals(lc).scheduler.run('unmount', {
             ...record.context,
             el: record.el,
             state: getState(record.el),
@@ -1248,7 +1270,19 @@ var LifecycleKit = (function () {
       return scope;
     }
 
+    function releaseObserver() {
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+    }
+
     function syncConnections() {
+      // 所有元素均已解绑时断开观察器，避免对大型 DOM 树的持续开销
+      if (bindings.size === 0) {
+        releaseObserver();
+        return;
+      }
       for (const record of bindings.values()) {
         const connected = !!record.el.isConnected;
         if (connected && !record.connected) {
@@ -1315,7 +1349,7 @@ var LifecycleKit = (function () {
         state: mountState,
         [ON_DEFERRED_SETTLED]: completeAsync,
       };
-      lc._scheduler.run(isRemount ? 'remount' : 'mount', mountContext);
+      getInternals(lc).scheduler.run(isRemount ? 'remount' : 'mount', mountContext);
 
       if (transition(el, ElemStatus.ASYNC_PENDING)) {
         if (!mountContext[DEFERRED_PENDING]) {
@@ -1341,7 +1375,7 @@ var LifecycleKit = (function () {
       }
       getState(el).cancelled = true;
       if (wasMounted && record.active) {
-        lc._scheduler.run('unmount', { ...record.context, el, state: getState(el) });
+        getInternals(lc).scheduler.run('unmount', { ...record.context, el, state: getState(el) });
       }
       record.handlingUnmount = true;
       if (record.scope) record.scope.dispose();
@@ -1423,7 +1457,7 @@ var LifecycleKit = (function () {
 
     function updateElement(el, prevProps, nextProps) {
       if (!el) return;
-      lc._scheduler.run('update', { el, state: getState(el), prevProps, nextProps });
+      getInternals(lc).scheduler.run('update', { el, state: getState(el), prevProps, nextProps });
     }
 
     function unmountElement(el) {
@@ -1432,15 +1466,12 @@ var LifecycleKit = (function () {
       if (record) {
         unmountRecord(record);
       } else {
-        lc._scheduler.run('unmount', { el });
+        getInternals(lc).scheduler.run('unmount', { el });
       }
     }
 
     function reset() {
-      if (observer) {
-        observer.disconnect();
-        observer = null;
-      }
+      releaseObserver();
       for (const record of bindings.values()) {
         if (record.scope) record.scope.dispose();
         resetState(record.el);
@@ -2557,9 +2588,77 @@ var LifecycleKit = (function () {
     return proxy;
   }
 
-  // 职责：Trusted Types 封装
+  // 职责：Trusted Types 封装（实际净化与校验，而非直接放行原始字符串）
 
   const policies = new Map();
+
+  /** 可能携带可执行内容的标签，需整体移除。 */
+  const DANGEROUS_TAGS = [
+    'script', 'style', 'iframe', 'object', 'embed', 'link',
+    'meta', 'base', 'form', 'svg', 'math', 'template',
+  ];
+
+  /** 可能触发脚本执行的 URL 属性值协议。 */
+  const DANGEROUS_SCHEME = /^\s*(?:javascript|vbscript|data\s*:\s*(?:text\/html|image\/svg\+xml))/i;
+
+  /** 需要校验协议的属性名。 */
+  function isURIAttribute(name) {
+    const lower = String(name).toLowerCase();
+    return (
+      lower === 'href' || lower === 'src' || lower === 'action' ||
+      lower === 'formaction' || lower === 'poster' || lower === 'background' ||
+      lower === 'xlink:href' || lower.endsWith(':href') || lower.endsWith(':src')
+    );
+  }
+
+  /** 事件处理器或可执行文档属性。 */
+  function isExecutableAttribute(name) {
+    const lower = String(name).toLowerCase();
+    return /^on[a-z]/.test(lower) || lower === 'srcdoc';
+  }
+
+  /** 对 HTML 字符串做基础净化，移除脚本标签、事件处理器与危险协议。 */
+  function sanitizeHTML(raw) {
+    let s = String(raw);
+    for (const tag of DANGEROUS_TAGS) {
+      s = s.replace(
+        new RegExp(`<\\s*${tag}\\b[^>]*>[\\s\\S]*?<\\s*\\/\\s*${tag}\\s*>`, 'gi'),
+        '',
+      );
+      s = s.replace(new RegExp(`<\\s*${tag}\\b[^>]*\\/?>`, 'gi'), '');
+    }
+    // 移除 on* 事件处理器属性
+    s = s.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+    // 清除 URL 属性中的危险协议
+    s = s.replace(
+      /(\s(?:[a-z-]+:)?(?:href|src|action|formaction|poster|background)\s*=\s*["']?)\s*(?:javascript|vbscript|data\s*:\s*(?:text\/html|image\/svg\+xml))[^"'\s>>]*/gi,
+      '$1',
+    );
+    return s;
+  }
+
+  /** 校验脚本/资源 URL 协议，拒绝可执行伪协议。 */
+  function sanitizeScriptURL(raw) {
+    const s = String(raw);
+    if (DANGEROUS_SCHEME.test(s)) {
+      throw new Error('Trusted Types: 拒绝不安全的脚本 URL');
+    }
+    return s;
+  }
+
+  /** 校验待设置的属性名与值，拒绝可执行属性与危险协议。 */
+  function validateAttribute(name, value) {
+    const key = String(name);
+    if (isExecutableAttribute(key)) {
+      throw new Error(`Trusted Types: 拒绝设置可执行属性 "${key}"`);
+    }
+    if (isURIAttribute(key) && DANGEROUS_SCHEME.test(String(value))) {
+      throw new Error(`Trusted Types: 拒绝设置危险协议的 URL 属性 "${key}"`);
+    }
+    if (key.toLowerCase() === 'style' && /expression\s*\(|javascript\s*:/i.test(String(value))) {
+      throw new Error('Trusted Types: 拒绝设置包含可执行表达式的 style');
+    }
+  }
 
   function normalizeOptions(options = {}) {
     if (typeof options === 'string') {
@@ -2594,8 +2693,8 @@ var LifecycleKit = (function () {
     if (cached !== undefined) return cached;
     try {
       const policy = window.trustedTypes.createPolicy(name, {
-        createHTML: (s) => s,
-        createScriptURL: (s) => s,
+        createHTML: (s) => sanitizeHTML(s),
+        createScriptURL: (s) => sanitizeScriptURL(s),
       });
       policies.set(name, policy);
       return policy;
@@ -2617,7 +2716,7 @@ var LifecycleKit = (function () {
   }
 
   /**
-   * 安全写入 HTML。
+   * 安全写入 HTML：先净化，再经 Trusted Types policy 转换。
    * @param {object} scope Scope
    * @param {Element} el 元素
    * @param {string} html HTML 字符串
@@ -2628,7 +2727,8 @@ var LifecycleKit = (function () {
     if (!el) return;
     const resolved = resolveOptions(scope, options);
     const policy = getPolicy(resolved);
-    const content = policy ? policy.createHTML(String(html)) : String(html);
+    const clean = sanitizeHTML(html);
+    const content = policy ? policy.createHTML(clean) : clean;
     el.innerHTML = content;
     if (resolved.clearOnDispose && scope && typeof scope.onCleanup === 'function') {
       scope.onCleanup(() => {
@@ -2639,7 +2739,7 @@ var LifecycleKit = (function () {
   }
 
   /**
-   * 安全设置属性。
+   * 安全设置属性：校验属性名与值后写入。
    * @param {object} scope Scope
    * @param {Element} el 元素
    * @param {string} name 属性名
@@ -2649,6 +2749,7 @@ var LifecycleKit = (function () {
    */
   function safeSetAttribute(scope, el, name, value, options) {
     if (!el) return;
+    validateAttribute(name, value);
     el.setAttribute(name, value);
     const resolved = resolveOptions(scope, options);
     if (resolved.clearOnDispose && scope && typeof scope.onCleanup === 'function') {
@@ -2717,10 +2818,6 @@ var LifecycleKit = (function () {
     }
 
     function invokeReady(fn, ctx, hookOptions = {}) {
-      if (isAsyncFunction(fn)) {
-        logger.warn('同步 hook "ready" 不能是 async 函数，已跳过', { type: 'ready' });
-        return;
-      }
       const controller = new AbortController();
       const cleanups = [];
       let finished = false;
@@ -2760,16 +2857,33 @@ var LifecycleKit = (function () {
         };
       }
 
-      try {
-        fn({ ...ctx, signal: controller.signal, onCleanup });
-      } catch (err) {
-        finish('error');
+      function report(err) {
         handleError(err, {
           type: 'ready',
           meta: ctx,
           fatal: !!hookOptions.fatal,
           lc,
         });
+      }
+
+      let result;
+      try {
+        result = fn({ ...ctx, signal: controller.signal, onCleanup });
+      } catch (err) {
+        finish('error');
+        report(err);
+        return;
+      }
+
+      // 允许 ready 阶段执行异步初始化；同步部分立即执行，Promise settle 后再收敛 signal 与清理。
+      if (isPromise(result)) {
+        Promise.resolve(result).then(
+          () => finish('complete'),
+          (err) => {
+            finish('error');
+            report(err);
+          },
+        );
         return;
       }
       finish('complete');
@@ -2814,10 +2928,37 @@ var LifecycleKit = (function () {
       }
     }
 
+    // 记录本实例创建的命名空间，便于 reset 清理，避免残留污染宿主全局对象
+    const ownedNamespaces = new Map();
+
     function namespace(name, hooks) {
       const target = typeof window !== 'undefined' ? window : globalThis;
-      if (target && name) target[name] = hooks;
+      if (!target || typeof name !== 'string' || !name) return hooks;
+      // 仅允许合法的标识符键，避免污染原型等特殊属性
+      if (!/^[A-Za-z_$][\w$]*$/.test(name)) {
+        logger.warn(`namespace 名称非法，已跳过: ${name}`, { type: 'namespace' });
+        return hooks;
+      }
+      const hadOwn = Object.prototype.hasOwnProperty.call(target, name);
+      const owner = ownedNamespaces.get(name);
+      if (hadOwn && owner !== target) {
+        logger.warn(`namespace "${name}" 已存在于全局对象，已跳过以避免覆盖`, { type: 'namespace' });
+        return hooks;
+      }
+      target[name] = hooks;
+      ownedNamespaces.set(name, target);
       return hooks;
+    }
+
+    function clearNamespaces() {
+      for (const [name, target] of ownedNamespaces) {
+        try {
+          delete target[name];
+        } catch {
+          // 忽略不可删除的宿主属性
+        }
+      }
+      ownedNamespaces.clear();
     }
 
     function defineHook(type, definition = {}) {
@@ -2858,16 +2999,18 @@ var LifecycleKit = (function () {
       return contract.unmount(el);
     }
 
+    let scheduler = null;
+
     function run(type, context = {}) {
-      return lc._scheduler.run(type, context);
+      return scheduler.run(type, context);
     }
 
     function runSync(type, context = {}) {
-      return lc._scheduler.runSync(type, context);
+      return scheduler.runSync(type, context);
     }
 
     function simulate(type, context = {}) {
-      return lc._scheduler.run(type, { ...context, simulated: true });
+      return scheduler.run(type, { ...context, simulated: true });
     }
 
     function safeHTML$1(targetScope, el, html, callOptions) {
@@ -2884,11 +3027,14 @@ var LifecycleKit = (function () {
       bootState?.boot(bootRoot);
     }
 
-    function reset() {
+    function reset(resetOptions = {}) {
       if (manager) manager.reset();
       if (rootScope) rootScope.dispose();
       if (bootState) bootState.reset();
-      registry.clear();
+      clearNamespaces();
+      // 仅显式要求时清空 hook 注册表，避免清空用户通过 on/once/register 注册的 hook
+      if (resetOptions.clearHooks) registry.clear();
+      clearReportQueue(lc);
       rootScope = createScope(lc, null);
       if (options.autoBoot && !options.ssr) bootState?.boot();
     }
@@ -2896,9 +3042,6 @@ var LifecycleKit = (function () {
     const lc = {
       version: VERSION,
       options,
-      _registry: registry,
-      _scheduler: null,
-      _logger: logger,
       on,
       once,
       register,
@@ -2922,7 +3065,8 @@ var LifecycleKit = (function () {
     };
 
     rootScope = createScope(lc, null);
-    lc._scheduler = createScheduler(registry, { lc, logger });
+    scheduler = createScheduler(registry, { lc, logger });
+    setInternals(lc, { registry, scheduler, logger });
     manager = createElementManager(lc);
     contract = createContract(lc, manager);
     bootState = createBoot(lc);

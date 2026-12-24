@@ -11,6 +11,7 @@ import {
   DEFERRED_PENDING,
   ON_DEFERRED_SETTLED,
 } from '../core/symbols.js';
+import { getInternals } from '../core/internals.js';
 
 function normalizeHooks(hooks) {
   const map = new Map();
@@ -37,7 +38,7 @@ export function createElementManager(lc) {
   function registerRecordHooks(record) {
     for (const [type, fns] of record.hookFns) {
       for (const fn of fns) {
-        const id = lc._registry.add(type, fn, {
+        const id = getInternals(lc).registry.add(type, fn, {
           ...record.options,
           _element: record.el,
         });
@@ -48,7 +49,7 @@ export function createElementManager(lc) {
 
   function unregisterRecordHooks(record) {
     for (const { type, id } of record.hookIds) {
-      lc._registry.remove(type, id);
+      getInternals(lc).registry.remove(type, id);
     }
     record.hookIds = [];
   }
@@ -73,7 +74,7 @@ export function createElementManager(lc) {
           transition(record.el, ElemStatus.UNMOUNTED);
         }
         getState(record.el).cancelled = true;
-        lc._scheduler.run('unmount', {
+        getInternals(lc).scheduler.run('unmount', {
           ...record.context,
           el: record.el,
           state: getState(record.el),
@@ -88,7 +89,19 @@ export function createElementManager(lc) {
     return scope;
   }
 
+  function releaseObserver() {
+    if (observer) {
+      observer.disconnect();
+      observer = null;
+    }
+  }
+
   function syncConnections() {
+    // 所有元素均已解绑时断开观察器，避免对大型 DOM 树的持续开销
+    if (bindings.size === 0) {
+      releaseObserver();
+      return;
+    }
     for (const record of bindings.values()) {
       const connected = !!record.el.isConnected;
       if (connected && !record.connected) {
@@ -155,7 +168,7 @@ export function createElementManager(lc) {
       state: mountState,
       [ON_DEFERRED_SETTLED]: completeAsync,
     };
-    lc._scheduler.run(isRemount ? 'remount' : 'mount', mountContext);
+    getInternals(lc).scheduler.run(isRemount ? 'remount' : 'mount', mountContext);
 
     if (transition(el, ElemStatus.ASYNC_PENDING)) {
       if (!mountContext[DEFERRED_PENDING]) {
@@ -181,7 +194,7 @@ export function createElementManager(lc) {
     }
     getState(el).cancelled = true;
     if (wasMounted && record.active) {
-      lc._scheduler.run('unmount', { ...record.context, el, state: getState(el) });
+      getInternals(lc).scheduler.run('unmount', { ...record.context, el, state: getState(el) });
     }
     record.handlingUnmount = true;
     if (record.scope) record.scope.dispose();
@@ -263,7 +276,7 @@ export function createElementManager(lc) {
 
   function updateElement(el, prevProps, nextProps) {
     if (!el) return;
-    lc._scheduler.run('update', { el, state: getState(el), prevProps, nextProps });
+    getInternals(lc).scheduler.run('update', { el, state: getState(el), prevProps, nextProps });
   }
 
   function unmountElement(el) {
@@ -272,15 +285,12 @@ export function createElementManager(lc) {
     if (record) {
       unmountRecord(record);
     } else {
-      lc._scheduler.run('unmount', { el });
+      getInternals(lc).scheduler.run('unmount', { el });
     }
   }
 
   function reset() {
-    if (observer) {
-      observer.disconnect();
-      observer = null;
-    }
+    releaseObserver();
     for (const record of bindings.values()) {
       if (record.scope) record.scope.dispose();
       resetState(record.el);

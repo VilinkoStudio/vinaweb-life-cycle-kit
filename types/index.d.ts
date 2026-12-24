@@ -3,6 +3,10 @@
 export type HookKind = 'sync' | 'deferred' | 'async';
 export type HookStatus = 'complete' | 'error' | 'timeout';
 
+export type HookFn<C extends HookContext = HookContext> = (ctx: C) => unknown;
+export type HookEntry<C extends HookContext = HookContext> = HookFn<C> | Array<HookFn<C>>;
+export type HookMap<C extends HookContext = HookContext> = Record<string, HookEntry<C>>;
+
 export interface HookOptions {
   once?: boolean;
   priority?: number;
@@ -41,6 +45,12 @@ export interface ErrorPayload {
   error: unknown;
 }
 
+export interface LoggerEvent {
+  level: string;
+  message: string;
+  [key: string]: unknown;
+}
+
 export interface LifecycleOptions {
   debug?: boolean;
   ssr?: boolean;
@@ -54,7 +64,7 @@ export interface LifecycleOptions {
   clearOnDispose?: boolean;
   onError?: (error: unknown, payload: ErrorPayload) => void;
   onMetric?: (metric: MetricPayload) => void;
-  logger?: { warn: (...args: unknown[]) => void };
+  logger?: ((event: LoggerEvent) => void) | { warn: (...args: unknown[]) => void };
 }
 
 export interface Scope {
@@ -62,8 +72,16 @@ export interface Scope {
   readonly disposed: boolean;
   parent: Scope | null;
   onCleanup(fn: () => void): () => void;
-  setTimeout(fn: (...args: unknown[]) => void, ms?: number): ReturnType<typeof setTimeout>;
-  setInterval(fn: (...args: unknown[]) => void, ms?: number): ReturnType<typeof setInterval>;
+  setTimeout<TArgs extends unknown[]>(
+    fn: (...args: TArgs) => void,
+    ms?: number,
+    ...args: TArgs
+  ): ReturnType<typeof setTimeout>;
+  setInterval<TArgs extends unknown[]>(
+    fn: (...args: TArgs) => void,
+    ms?: number,
+    ...args: TArgs
+  ): ReturnType<typeof setInterval>;
   addEventListener(
     target: EventTarget,
     type: string,
@@ -81,17 +99,37 @@ export interface SafeWriteOptions {
   clearOnDispose?: boolean;
 }
 
+export interface ResetOptions {
+  /** 是否同时清空通过 on/once/register 注册的 hook，默认 false（保留 hook）。 */
+  clearHooks?: boolean;
+}
+
 export interface Lifecycle {
   readonly version: string;
   readonly options: LifecycleOptions;
 
-  on(type: string, fn: (ctx: HookContext) => unknown, options?: HookOptions): () => void;
-  once(type: string, fn: (ctx: HookContext) => unknown, options?: HookOptions): () => void;
-  register(hooks: Record<string, ((ctx: HookContext) => unknown) | Array<(ctx: HookContext) => unknown>>, options?: HookOptions): void;
-  namespace(name: string, hooks: unknown): unknown;
+  on<C extends HookContext = HookContext>(
+    type: string,
+    fn: HookFn<C>,
+    options?: HookOptions,
+  ): () => void;
+  once<C extends HookContext = HookContext>(
+    type: string,
+    fn: HookFn<C>,
+    options?: HookOptions,
+  ): () => void;
+  register<T extends HookMap>(
+    hooks: T,
+    options?: HookOptions,
+  ): void;
+  namespace<T extends Record<string, unknown>>(name: string, hooks: T): T;
   defineHook(type: string, definition: { kind?: HookKind; timeout?: number }): void;
 
-  element(el: Element, hooks?: Record<string, ((ctx: HookContext) => unknown) | Array<(ctx: HookContext) => unknown>>, options?: HookOptions): Scope;
+  element(
+    el: Element,
+    hooks?: HookMap,
+    options?: HookOptions,
+  ): Scope;
   scopeOf(el: Element): Scope | null;
   props<T extends Record<string, unknown> = Record<string, unknown>>(el: Element): T;
   scope(parent?: Scope): Scope;
@@ -110,7 +148,7 @@ export interface Lifecycle {
   safeSetAttribute(scope: Scope, el: Element, name: string, value: string, options?: SafeWriteOptions): void;
 
   boot(root?: unknown): void;
-  reset(): void;
+  reset(options?: ResetOptions): void;
 }
 
 export declare const VERSION: string;

@@ -1,7 +1,7 @@
 // 职责：生命周期工厂
 
 import { createRegistry } from './core/hook-registry.js';
-import { createScheduler, isAsyncFunction } from './core/scheduler.js';
+import { createScheduler, isPromise } from './core/scheduler.js';
 import { createLogger } from './core/logger.js';
 import { HOOK_KINDS, defineHookKind } from './core/hook-kind.js';
 import {
@@ -11,6 +11,7 @@ import {
 } from './core/errors.js';
 import { configureMetrics } from './core/metrics.js';
 import { ELEMENT_ONLY } from './core/symbols.js';
+import { setInternals } from './core/internals.js';
 import { createScope } from './scope/scope.js';
 import { createElementManager } from './dom/element.js';
 import { createContract } from './runtime/contract.js';
@@ -81,10 +82,6 @@ export function createLifecycle(userOptions = {}) {
   }
 
   function invokeReady(fn, ctx, hookOptions = {}) {
-    if (isAsyncFunction(fn)) {
-      logger.warn('同步 hook "ready" 不能是 async 函数，已跳过', { type: 'ready' });
-      return;
-    }
     const controller = new AbortController();
     const cleanups = [];
     let finished = false;
@@ -124,16 +121,33 @@ export function createLifecycle(userOptions = {}) {
       };
     }
 
-    try {
-      fn({ ...ctx, signal: controller.signal, onCleanup });
-    } catch (err) {
-      finish('error');
+    function report(err) {
       handleError(err, {
         type: 'ready',
         meta: ctx,
         fatal: !!hookOptions.fatal,
         lc,
       });
+    }
+
+    let result;
+    try {
+      result = fn({ ...ctx, signal: controller.signal, onCleanup });
+    } catch (err) {
+      finish('error');
+      report(err);
+      return;
+    }
+
+    // 允许 ready 阶段执行异步初始化；同步部分立即执行，Promise settle 后再收敛 signal 与清理。
+    if (isPromise(result)) {
+      Promise.resolve(result).then(
+        () => finish('complete'),
+        (err) => {
+          finish('error');
+          report(err);
+        },
+      );
       return;
     }
     finish('complete');
@@ -178,10 +192,38 @@ export function createLifecycle(userOptions = {}) {
     }
   }
 
+  // 记录本实例创建的命名空间，便于 reset 清理，避免残留污染宿主全局对象
+  const ownedNamespaces = new Map();
+
   function namespace(name, hooks) {
     const target = typeof window !== 'undefined' ? window : globalThis;
-    if (target && name) target[name] = hooks;
+    if (!target || typeof name !== 'string' || !name) return hooks;
+    // 仅允许合法的标识符键，避免污染原型等特殊属性
+    if (!/^[A-Za-z_$][\w$]*$/.test(name)) {
+      logger.warn(`namespace 名称非法，已跳过: ${name}`, { type: 'namespace' });
+      return hooks;
+    }
+    const hadOwn = Object.prototype.hasOwnProperty.call(target, name);
+    const previous = hadOwn ? target[name] : undefined;
+    const owner = ownedNamespaces.get(name);
+    if (hadOwn && owner !== target) {
+      logger.warn(`namespace "${name}" 已存在于全局对象，已跳过以避免覆盖`, { type: 'namespace' });
+      return hooks;
+    }
+    target[name] = hooks;
+    ownedNamespaces.set(name, target);
     return hooks;
+  }
+
+  function clearNamespaces() {
+    for (const [name, target] of ownedNamespaces) {
+      try {
+        delete target[name];
+      } catch {
+        // 忽略不可删除的宿主属性
+      }
+    }
+    ownedNamespaces.clear();
   }
 
   function defineHook(type, definition = {}) {
@@ -222,16 +264,18 @@ export function createLifecycle(userOptions = {}) {
     return contract.unmount(el);
   }
 
+  let scheduler = null;
+
   function run(type, context = {}) {
-    return lc._scheduler.run(type, context);
+    return scheduler.run(type, context);
   }
 
   function runSync(type, context = {}) {
-    return lc._scheduler.runSync(type, context);
+    return scheduler.runSync(type, context);
   }
 
   function simulate(type, context = {}) {
-    return lc._scheduler.run(type, { ...context, simulated: true });
+    return scheduler.run(type, { ...context, simulated: true });
   }
 
   function safeHTML(targetScope, el, html, callOptions) {
@@ -248,12 +292,14 @@ export function createLifecycle(userOptions = {}) {
     bootState?.boot(bootRoot);
   }
 
-  function reset() {
+  function reset(resetOptions = {}) {
     if (manager) manager.reset();
     if (rootScope) rootScope.dispose();
     if (bootState) bootState.reset();
-    registry.clear();
-    clearReportQueue();
+    clearNamespaces();
+    // 仅显式要求时清空 hook 注册表，避免清空用户通过 on/once/register 注册的 hook
+    if (resetOptions.clearHooks) registry.clear();
+    clearReportQueue(lc);
     rootScope = createScope(lc, null);
     if (options.autoBoot && !options.ssr) bootState?.boot();
   }
@@ -261,9 +307,6 @@ export function createLifecycle(userOptions = {}) {
   const lc = {
     version: VERSION,
     options,
-    _registry: registry,
-    _scheduler: null,
-    _logger: logger,
     on,
     once,
     register,
@@ -287,7 +330,8 @@ export function createLifecycle(userOptions = {}) {
   };
 
   rootScope = createScope(lc, null);
-  lc._scheduler = createScheduler(registry, { lc, logger });
+  scheduler = createScheduler(registry, { lc, logger });
+  setInternals(lc, { registry, scheduler, logger });
   manager = createElementManager(lc);
   contract = createContract(lc, manager);
   bootState = createBoot(lc);

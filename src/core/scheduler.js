@@ -171,13 +171,6 @@ export function createScheduler(registry, options = {}) {
     if (!hooks.length) emitBridgeEvent(lc, type, context);
     for (const hook of hooks) {
       if (!allowOnce(hook, context)) continue;
-      if (isAsyncFunction(hook.fn)) {
-        logger.warn(`同步 hook "${type}" 不能是 async 函数，已跳过`, {
-          type,
-          hookId: hook.id,
-        });
-        continue;
-      }
       const start = now();
       const { hookContext, finish } = createHookContext(context);
       let result;
@@ -196,15 +189,16 @@ export function createScheduler(registry, options = {}) {
         (typeof result === 'object' || typeof result === 'function') &&
         typeof result.then === 'function'
       ) {
-        logger.warn(`同步 hook "${type}" 返回了 Promise，结果被忽略`, {
-          type,
-          hookId: hook.id,
-        });
-        try {
-          result.catch?.((err) => report(hook, hookContext, err));
-        } catch {
-        }
+        // 允许 sync hook 执行异步逻辑；同步部分立即执行，Promise settle 后再收敛 signal 与清理
+        Promise.resolve(result).then(
+          () => finish('complete'),
+          (err) => {
+            finish('error');
+            report(hook, hookContext, err);
+          },
+        );
       } else if (!failed) {
+        finish('complete');
         results.push(result);
       }
       if (!failed) finish('complete');

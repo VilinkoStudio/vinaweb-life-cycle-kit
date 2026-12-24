@@ -5,4 +5,3 @@ node_modules/
 .vscode/
 coverage/
 *.tgz
-CHANGELOG.md

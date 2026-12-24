@@ -1,60 +1,79 @@
-// 职责：错误捕获与上报
+// 职责：错误收集与上报（按实例隔离，避免多实例互相污染）
+import { configureMetrics } from './metrics.js';
 
 let defaultOptions = {};
-
-/** 错误上报队列。 */
+let defaultConfigured = false;
+/** 无实例时的默认错误队列（向后兼容导出）。 */
 export const reportQueue = [];
+/** 按 lifecycle 实例隔离的错误队列，使用 WeakMap 避免持有实例引用。 */
+const instanceQueues = new WeakMap();
 
 /**
- * 配置默认错误处理选项。
- * @param {object} options 生命周期 options
- * @returns {void}
+ * 配置兜底错误处理选项；仅首次生效，避免后创建的实例覆盖前一个实例的默认配置。
+ * 各实例通过自身的 options 隔离，互不干扰。
  */
 export function configureErrors(options) {
-  defaultOptions = options || {};
+  if (!defaultConfigured) {
+    defaultOptions = options || {};
+    defaultConfigured = true;
+  }
 }
 
-/**
- * 处理 hook 错误。
- * @param {unknown} err 错误
- * @param {{ type?: string, hookId?: number, element?: Element, meta?: object, fatal?: boolean, lc?: object }} [ctx] 上下文
- * @returns {void}
- */
-export function handleError(err, ctx = {}) {
+function queueFor(lc) {
+  if (!lc || typeof lc !== 'object') return reportQueue;
+  let q = instanceQueues.get(lc);
+  if (!q) {
+    q = [];
+    instanceQueues.set(lc, q);
+  }
+  return q;
+}
+
+export function getReportQueue(lc) {
+  return queueFor(lc);
+}
+
+export function clearReportQueue(lc) {
+  if (lc && typeof lc === 'object') {
+    const q = instanceQueues.get(lc);
+    if (q) q.length = 0;
+    return;
+  }
+  reportQueue.length = 0;
+}
+
+export function handleError(err, ctx) {
+  ctx = ctx || {};
   const options = ctx.lc?.options ?? ctx.options ?? defaultOptions;
   const payload = {
     type: ctx.type,
     hookId: ctx.hookId,
-    element: ctx.element ?? ctx.el,
+    element: ctx.element,
     meta: ctx.meta,
     fatal: !!ctx.fatal,
     error: err,
   };
-  reportQueue.push(payload);
-  if (options && typeof options.onError === 'function') {
-    try {
-      options.onError(err, payload);
-    } catch (onErrorErr) {
-      if (options.debug && typeof console !== 'undefined') {
-        console.error('[lifecycle-kit] onError threw', onErrorErr);
-      }
+  // 按实例隔离记录，避免多个 lifecycle 实例的错误混入同一队列
+  queueFor(ctx.lc).push(payload);
+  if (typeof options.onError === 'function') {
+    options.onError(err, payload);
+  }
+  // 未配置 onError 时至少告警，避免错误被完全静默；debug 模式下输出完整信息
+  else if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+    if (options.debug && typeof console.error === 'function') {
+      console.error('[lifecycle-kit] hook error', payload);
+    } else {
+      console.warn('[lifecycle-kit] hook error (no onError configured):', payload.type || 'unknown', err);
     }
   }
   if (ctx.fatal) throw err;
 }
 
-/**
- * 读取错误上报队列。
- * @returns {Array<object>} 队列
- */
-export function getReportQueue() {
-  return reportQueue;
-}
-
-/**
- * 清空错误上报队列。
- * @returns {void}
- */
-export function clearReportQueue() {
-  reportQueue.length = 0;
+export function setupErrorHandlers(options, registry) {
+  configureErrors(options);
+  configureMetrics(options);
+  const sink = getReportQueue(options.lc);
+  return () => {
+    sink.length = 0;
+  };
 }

@@ -1,14 +1,19 @@
 // 职责：hook 耗时打点
 
 let defaultOptions = {};
+let defaultConfigured = false;
 
 /**
- * 配置默认打点选项。
+ * 配置兜底打点选项；仅首次生效，避免后创建的实例覆盖前一个实例的默认配置。
+ * 各实例通过自身的 options 隔离，互不干扰。
  * @param {object} options 生命周期 options
  * @returns {void}
  */
 export function configureMetrics(options) {
-  defaultOptions = options || {};
+  if (!defaultConfigured) {
+    defaultOptions = options || {};
+    defaultConfigured = true;
+  }
 }
 
 /**
