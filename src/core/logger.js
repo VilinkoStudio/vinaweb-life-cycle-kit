@@ -7,10 +7,22 @@
  */
 export function createLogger(options = {}) {
   function emit(level, message, meta = {}) {
-    if (typeof options.logger === 'function') {
+    const custom = options.logger;
+    if (typeof custom === 'function') {
       try {
-        options.logger({ level, message, ...meta });
+        custom({ level, message, ...meta });
       } catch {
+      }
+    } else if (custom && typeof custom === 'object') {
+      // 兼容 { warn } / { error } / { ... } 对象形态，与 scheduler 的判断保持一致
+      const fn = custom[level] || custom.warn;
+      if (typeof fn === 'function') {
+        try {
+          fn.call(custom, level === 'warn' || level === 'error'
+            ? `[lifecycle-kit] ${message}`
+            : message, meta);
+        } catch {
+        }
       }
     }
     if (options.debug && typeof console !== 'undefined') {

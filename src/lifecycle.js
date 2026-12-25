@@ -7,10 +7,8 @@ import { HOOK_KINDS, defineHookKind, createHookKindStore } from './core/hook-kin
 import { createOnceStore } from './core/once.js';
 import {
   handleError,
-  configureErrors,
   clearReportQueue,
 } from './core/errors.js';
-import { configureMetrics } from './core/metrics.js';
 import { ELEMENT_ONLY } from './core/symbols.js';
 import { setInternals } from './core/internals.js';
 import { createScope } from './scope/scope.js';
@@ -69,8 +67,6 @@ export function createLifecycle(userOptions = {}) {
       { worker: true, ssr: options.ssr },
     );
   }
-  configureErrors(options);
-  configureMetrics(options);
   const registry = createRegistry();
   // 实例级隔离状态，避免多实例共享全局可变表导致串号或污染
   const hookKinds = createHookKindStore();

@@ -5,7 +5,7 @@ import {
   getHookTimeout,
 } from './hook-kind.js';
 import { sortHooks as sortHooksByOrder, directionFor } from './order.js';
-import { shouldRunOnce } from './once.js';
+import { shouldRunOnce, unmarkOnce } from './once.js';
 import { handleError } from './errors.js';
 import { emitMetric } from './metrics.js';
 import { createLogger } from './logger.js';
@@ -89,15 +89,23 @@ export function createScheduler(registry, options = {}) {
     return sortHooksByOrder(hooks, directionFor(type));
   }
 
+  function onceKeyFor(hook, context) {
+    const el = context?.el;
+    return el !== null && el !== undefined &&
+      (typeof el === 'object' || typeof el === 'function')
+      ? el
+      : hook;
+  }
+
   function allowOnce(hook, context) {
     if (!hook.options?.once) return true;
-    const el = context?.el;
-    const key =
-      el !== null && el !== undefined &&
-      (typeof el === 'object' || typeof el === 'function')
-        ? el
-        : hook;
-    return shouldRunOnce(key, hook.id, onceStore);
+    return shouldRunOnce(onceKeyFor(hook, context), hook.id, onceStore);
+  }
+
+  function releaseOnce(hook, context) {
+    if (!hook.options?.once) return;
+    // once hook 失败或超时时撤销标记，允许后续重试，避免一次失败永久失效
+    unmarkOnce(onceKeyFor(hook, context), hook.id, onceStore);
   }
 
   function report(hook, context, err) {
@@ -190,25 +198,31 @@ export function createScheduler(registry, options = {}) {
         finish('error');
         report(hook, hookContext, err);
       }
-      const end = now();
-      metric(hook, start, end, failed ? 'error' : 'complete');
       if (isPromise(result)) {
         // 允许 sync hook 执行异步逻辑；同步部分立即执行，Promise settle 后再收敛
-        // signal、清理与桥接事件，与 runDeferred 的异步 hook 事件时序保持一致。
+        // signal、清理、指标与桥接事件，与 runDeferred 的异步 hook 事件时序保持一致。
+        // 指标必须等 Promise settle 后按真实耗时打点，否则异步 hook 会误报 cost≈0/complete。
         // 返回值仅包含同步结果，异步结果通过 onMetric / 桥接事件传递。
         Promise.resolve(result).then(
           () => {
             finish('complete');
+            metric(hook, start, now(), 'complete');
             emitBridgeEvent(lc, type, context);
           },
           (err) => {
             finish('error');
+            releaseOnce(hook, context);
             report(hook, hookContext, err);
+            metric(hook, start, now(), 'error');
             emitBridgeEvent(lc, type, context);
           },
         );
       } else {
-        if (!failed) {
+        const end = now();
+        metric(hook, start, end, failed ? 'error' : 'complete');
+        if (failed) {
+          releaseOnce(hook, context);
+        } else {
           finish('complete');
           results.push(result);
         }
@@ -245,7 +259,8 @@ export function createScheduler(registry, options = {}) {
       if (isPromise(result)) {
         tail.push({ hook, start, promise: result, finish, timedOut: false });
       } else {
-        if (!failed) finish('complete');
+        if (failed) releaseOnce(hook, context);
+        else finish('complete');
         const end = now();
         metric(hook, start, end, failed ? 'error' : 'complete');
         if (!failed) results.push(result);
@@ -280,6 +295,7 @@ export function createScheduler(registry, options = {}) {
                 ? 'error'
                 : 'complete';
             entry.finish(status);
+            if (status !== 'complete') releaseOnce(entry.hook, context);
             if (outcome.status === 'rejected') {
               report(entry.hook, context, outcome.reason);
             }
@@ -344,6 +360,7 @@ export function createScheduler(registry, options = {}) {
       } catch (err) {
         const end = now();
         finish('error');
+        releaseOnce(hook, ctx);
         metric(hook, start, end, timedOut ? 'timeout' : 'error');
         emitBridgeEvent(lc, type, ctx);
         throw err;

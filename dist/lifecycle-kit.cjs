@@ -17,7 +17,14 @@ function createRegistry() {
 
     add(type, fn, options = {}) {
       if (typeof fn !== 'function') return null;
-      const hook = { id: ++seq, type, fn, options: { ...options }, seq };
+      const id = ++seq;
+      // 排序键 seq 允许用户通过 options.seq 指定；id 仍保持内部唯一自增，
+      // 用于 remove / once 标记，避免用户 seq 冲突破坏身份标识。
+      const hookSeq =
+        typeof options.seq === 'number' && Number.isFinite(options.seq)
+          ? options.seq
+          : seq;
+      const hook = { id, type, fn, options: { ...options }, seq: hookSeq };
       let list = hooks.get(type);
       if (!list) {
         list = [];
@@ -69,6 +76,20 @@ function createRegistry() {
  * 内置 hook 类型 -> 执行 kind 映射。
  * @type {Record<string, 'sync' | 'deferred' | 'async'>}
  */
+/** 合法的执行 kind。 */
+const VALID_HOOK_KINDS = new Set(['sync', 'deferred', 'async']);
+
+/**
+ * 规范化 kind，非法值回退到 'sync' 并返回是否合法。
+ * @param {*} kind kind 值
+ * @returns {{ kind: 'sync'|'deferred'|'async', valid: boolean }}
+ */
+function normalizeHookKind(kind) {
+  return VALID_HOOK_KINDS.has(kind)
+    ? { kind, valid: true }
+    : { kind: 'sync', valid: false };
+}
+
 const HOOK_KINDS = {
   ready: 'sync',
   resourcesLoaded: 'async',
@@ -133,7 +154,11 @@ function createHookKindStore() {
   return {
     define(type, kind = 'sync', timeout) {
       if (typeof type !== 'string' || !type) return;
-      kinds[type] = kind;
+      const normalized = normalizeHookKind(kind);
+      if (!normalized.valid) {
+        console.warn(`[lifecycle-kit] 忽略非法 hook kind "${String(kind)}"（type="${type}"），回退为 "sync"`);
+      }
+      kinds[type] = normalized.kind;
       if (typeof timeout === 'number') timeouts[type] = timeout;
       else delete timeouts[type];
     },
@@ -178,7 +203,12 @@ function defineHookKind(type, kind = 'sync', timeout, store) {
     store.define(type, kind, timeout);
     return;
   }
-  CUSTOM_HOOK_KINDS[type] = kind;
+  if (typeof type !== 'string' || !type) return;
+  const normalized = normalizeHookKind(kind);
+  if (!normalized.valid) {
+    console.warn(`[lifecycle-kit] 忽略非法 hook kind "${String(kind)}"（type="${type}"），回退为 "sync"`);
+  }
+  CUSTOM_HOOK_KINDS[type] = normalized.kind;
   if (typeof timeout === 'number') CUSTOM_HOOK_TIMEOUTS[type] = timeout;
 }
 
@@ -270,7 +300,7 @@ function sortHooks(hooks, typeOrDirection = 'down') {
     }
   }
 
-  const indexed = list.map((hook, index) => ({ hook, index, depth: depths.get(hook) ?? 0 }));
+  const indexed = list.map((hook) => ({ hook, depth: depths.get(hook) ?? 0 }));
   indexed.sort((a, b) => {
     const pa = a.hook.options?.priority ?? 100;
     const pb = b.hook.options?.priority ?? 100;
@@ -292,7 +322,7 @@ function sortHooks(hooks, typeOrDirection = 'down') {
  * 创建实例级 once 标记表。
  * 不同实例的 hookId 均从 1 开始，若共享全局 marks 会对同一元素误判"已执行"，
  * 因此标记表必须按实例隔离；WeakMap 键为元素或函数对象，不阻止 GC。
- * @returns {{ hasRun: Function, markRun: Function, shouldRunOnce: Function, clear: Function }}
+ * @returns {{ hasRun: Function, markRun: Function, unmarkRun: Function, shouldRunOnce: Function, clear: Function }}
  */
 function createOnceStore() {
   let marks = new WeakMap();
@@ -313,6 +343,12 @@ function createOnceStore() {
     ids.add(hookId);
   }
 
+  function unmarkRun(key, hookId) {
+    if (!key || (typeof key !== 'object' && typeof key !== 'function')) return;
+    const ids = marks.get(key);
+    if (ids) ids.delete(hookId);
+  }
+
   function clear() {
     // WeakMap 不可枚举，整体替换引用即可释放全部旧标记，由 GC 回收
     marks = new WeakMap();
@@ -321,6 +357,7 @@ function createOnceStore() {
   return {
     hasRun,
     markRun,
+    unmarkRun,
     clear,
     shouldRunOnce(key, hookId) {
       if (hasRun(key, hookId)) return false;
@@ -358,6 +395,24 @@ function markRun(key, hookId, store) {
 }
 
 /**
+ * 撤销一次性 hook 的执行标记。
+ * 当 hook 抛错或超时时调用，避免 once hook 因一次失败而永久失效、无法重试。
+ * @param {object} key 元素或 hook 引用
+ * @param {number|string} hookId hook 标识
+ * @param {object} [store] 实例级标记表
+ * @returns {void}
+ */
+function unmarkOnce(key, hookId, store) {
+  if (store) {
+    store.unmarkRun?.(key, hookId);
+    return;
+  }
+  if (!key || (typeof key !== 'object' && typeof key !== 'function')) return;
+  const ids = marks.get(key);
+  if (ids) ids.delete(hookId);
+}
+
+/**
  * 检查并执行一次性 hook，返回是否允许执行。
  * @param {object} key 元素或 hook 引用
  * @param {number|string} hookId hook 标识
@@ -368,37 +423,6 @@ function shouldRunOnce(key, hookId, store) {
   if (hasRun(key, hookId, store)) return false;
   markRun(key, hookId, store);
   return true;
-}
-
-// 职责：hook 耗时打点
-
-
-/**
- * 上报一次 hook 执行耗时。
- * @param {{ type: string, hookId?: number, cost: number, start?: number, end?: number, status?: 'complete'|'error'|'timeout', lc?: object }} metric 打点
- * @returns {void}
- */
-function emitMetric(metric) {
-  const options = metric.lc?.options ?? metric.options ?? {};
-  const { lc, options: _options, ...payload } = metric;
-  if (typeof options.onMetric === 'function') {
-    try {
-      options.onMetric(payload);
-    } catch (err) {
-      if (options.debug && typeof console !== 'undefined') {
-        console.error('[lifecycle-kit] onMetric threw', err);
-      }
-    }
-  }
-  if (options.debug && typeof console !== 'undefined' && typeof console.table === 'function') {
-    console.table([
-      {
-        type: payload.type,
-        hookId: payload.hookId,
-        cost: payload.cost,
-      },
-    ]);
-  }
 }
 
 // 职责：错误收集与上报（按实例隔离，避免多实例互相污染）
@@ -473,6 +497,37 @@ function handleError(err, ctx) {
   // 不在此处 throw 中断调度遍历，以保证后续 hook 与清理链收敛，与 Scope.dispose 容错语义一致。
 }
 
+// 职责：hook 耗时打点
+
+
+/**
+ * 上报一次 hook 执行耗时。
+ * @param {{ type: string, hookId?: number, cost: number, start?: number, end?: number, status?: 'complete'|'error'|'timeout', lc?: object }} metric 打点
+ * @returns {void}
+ */
+function emitMetric(metric) {
+  const options = metric.lc?.options ?? metric.options ?? {};
+  const { lc, options: _options, ...payload } = metric;
+  if (typeof options.onMetric === 'function') {
+    try {
+      options.onMetric(payload);
+    } catch (err) {
+      if (options.debug && typeof console !== 'undefined') {
+        console.error('[lifecycle-kit] onMetric threw', err);
+      }
+    }
+  }
+  if (options.debug && typeof console !== 'undefined' && typeof console.table === 'function') {
+    console.table([
+      {
+        type: payload.type,
+        hookId: payload.hookId,
+        cost: payload.cost,
+      },
+    ]);
+  }
+}
+
 // 职责：日志工具
 
 /**
@@ -482,10 +537,22 @@ function handleError(err, ctx) {
  */
 function createLogger(options = {}) {
   function emit(level, message, meta = {}) {
-    if (typeof options.logger === 'function') {
+    const custom = options.logger;
+    if (typeof custom === 'function') {
       try {
-        options.logger({ level, message, ...meta });
+        custom({ level, message, ...meta });
       } catch {
+      }
+    } else if (custom && typeof custom === 'object') {
+      // 兼容 { warn } / { error } / { ... } 对象形态，与 scheduler 的判断保持一致
+      const fn = custom[level] || custom.warn;
+      if (typeof fn === 'function') {
+        try {
+          fn.call(custom, level === 'warn' || level === 'error'
+            ? `[lifecycle-kit] ${message}`
+            : message, meta);
+        } catch {
+        }
       }
     }
     if (options.debug && typeof console !== 'undefined') {
@@ -579,6 +646,46 @@ async function runSeries(hooks, context, executor) {
 
 // 职责：lc:* 事件桥接
 
+const lcIds = new WeakMap();
+let nextLcId = 1;
+
+function idFor(lc) {
+  let id = lcIds.get(lc);
+  if (!id) {
+    id = nextLcId++;
+    lcIds.set(lc, id);
+  }
+  return id;
+}
+
+// 内部对象/函数不应通过 CustomEvent.detail 暴露给任意 document 监听器。
+const EXCLUDED_DETAIL_KEYS = new Set([
+  'signal',
+  'onCleanup',
+  'finish',
+  'raw',
+  'context',
+  'parent',
+]);
+
+/**
+ * 构造对外安全的 detail 副本：跳过 Symbol 键、内部对象与函数，附加实例标识。
+ * @param {object} context hook 上下文
+ * @param {object} lc 生命周期实例
+ * @returns {object} 净化后的 detail
+ */
+function safeDetail(context, lc) {
+  const detail = { lcId: idFor(lc) };
+  if (!context || typeof context !== 'object') return detail;
+  for (const key of Object.keys(context)) {
+    if (EXCLUDED_DETAIL_KEYS.has(key)) continue;
+    const value = context[key];
+    if (typeof value === 'function') continue;
+    detail[key] = value;
+  }
+  return detail;
+}
+
 /**
  * 把 hook 调用桥接为 lc:* CustomEvent。
  * @param {object} lc 生命周期实例
@@ -589,27 +696,31 @@ async function runSeries(hooks, context, executor) {
 function emitBridgeEvent(lc, type, context) {
   if (!lc || lc.options?.domEvents === false || lc.options?.ssr) return;
   if (context?.simulated) return;
+  const el = context?.el;
   const target =
-    typeof document !== 'undefined'
-      ? document
-      : typeof window !== 'undefined'
-        ? window
-        : null;
+    el && el.isConnected && typeof el.dispatchEvent === 'function'
+      ? el
+      : typeof document !== 'undefined'
+        ? document
+        : typeof window !== 'undefined'
+          ? window
+          : null;
   if (!target || typeof target.dispatchEvent !== 'function') return;
   const prefix = lc.options?.eventPrefix ?? 'lc:';
   const name = `${prefix}${type}`;
+  const detail = safeDetail(context, lc);
   try {
     const Ctor = globalThis.CustomEvent;
     let event;
     if (typeof Ctor === 'function') {
       event = new Ctor(name, {
-        detail: context,
+        detail,
         bubbles: true,
         composed: true,
       });
     } else if (typeof document !== 'undefined' && typeof document.createEvent === 'function') {
       event = document.createEvent('CustomEvent');
-      event.initCustomEvent(name, true, false, context);
+      event.initCustomEvent(name, true, false, detail);
     } else {
       return;
     }
@@ -699,15 +810,23 @@ function createScheduler(registry, options = {}) {
     return sortHooks(hooks, directionFor(type));
   }
 
+  function onceKeyFor(hook, context) {
+    const el = context?.el;
+    return el !== null && el !== undefined &&
+      (typeof el === 'object' || typeof el === 'function')
+      ? el
+      : hook;
+  }
+
   function allowOnce(hook, context) {
     if (!hook.options?.once) return true;
-    const el = context?.el;
-    const key =
-      el !== null && el !== undefined &&
-      (typeof el === 'object' || typeof el === 'function')
-        ? el
-        : hook;
-    return shouldRunOnce(key, hook.id, onceStore);
+    return shouldRunOnce(onceKeyFor(hook, context), hook.id, onceStore);
+  }
+
+  function releaseOnce(hook, context) {
+    if (!hook.options?.once) return;
+    // once hook 失败或超时时撤销标记，允许后续重试，避免一次失败永久失效
+    unmarkOnce(onceKeyFor(hook, context), hook.id, onceStore);
   }
 
   function report(hook, context, err) {
@@ -800,25 +919,31 @@ function createScheduler(registry, options = {}) {
         finish('error');
         report(hook, hookContext, err);
       }
-      const end = now();
-      metric(hook, start, end, failed ? 'error' : 'complete');
       if (isPromise(result)) {
         // 允许 sync hook 执行异步逻辑；同步部分立即执行，Promise settle 后再收敛
-        // signal、清理与桥接事件，与 runDeferred 的异步 hook 事件时序保持一致。
+        // signal、清理、指标与桥接事件，与 runDeferred 的异步 hook 事件时序保持一致。
+        // 指标必须等 Promise settle 后按真实耗时打点，否则异步 hook 会误报 cost≈0/complete。
         // 返回值仅包含同步结果，异步结果通过 onMetric / 桥接事件传递。
         Promise.resolve(result).then(
           () => {
             finish('complete');
+            metric(hook, start, now(), 'complete');
             emitBridgeEvent(lc, type, context);
           },
           (err) => {
             finish('error');
+            releaseOnce(hook, context);
             report(hook, hookContext, err);
+            metric(hook, start, now(), 'error');
             emitBridgeEvent(lc, type, context);
           },
         );
       } else {
-        if (!failed) {
+        const end = now();
+        metric(hook, start, end, failed ? 'error' : 'complete');
+        if (failed) {
+          releaseOnce(hook, context);
+        } else {
           finish('complete');
           results.push(result);
         }
@@ -855,7 +980,8 @@ function createScheduler(registry, options = {}) {
       if (isPromise(result)) {
         tail.push({ hook, start, promise: result, finish, timedOut: false });
       } else {
-        if (!failed) finish('complete');
+        if (failed) releaseOnce(hook, context);
+        else finish('complete');
         const end = now();
         metric(hook, start, end, failed ? 'error' : 'complete');
         if (!failed) results.push(result);
@@ -890,6 +1016,7 @@ function createScheduler(registry, options = {}) {
                 ? 'error'
                 : 'complete';
             entry.finish(status);
+            if (status !== 'complete') releaseOnce(entry.hook, context);
             if (outcome.status === 'rejected') {
               report(entry.hook, context, outcome.reason);
             }
@@ -954,6 +1081,7 @@ function createScheduler(registry, options = {}) {
       } catch (err) {
         const end = now();
         finish('error');
+        releaseOnce(hook, ctx);
         metric(hook, start, end, timedOut ? 'timeout' : 'error');
         emitBridgeEvent(lc, type, ctx);
         throw err;
@@ -983,13 +1111,14 @@ function createScheduler(registry, options = {}) {
  * @param {object} scope Scope
  * @param {Function} fn 回调
  * @param {number} [ms=0] 延迟
+ * @param {...*} args 透传给回调的实参
  * @returns {*} 定时器 id
  */
-function managedSetTimeout(scope, fn, ms = 0) {
+function managedSetTimeout(scope, fn, ms = 0, ...args) {
   const lc = scope._lc;
   const id = globalThis.setTimeout(() => {
     try {
-      fn();
+      fn(...args);
     } catch (err) {
       handleError(err, { type: 'timer', lc });
     }
@@ -1003,13 +1132,14 @@ function managedSetTimeout(scope, fn, ms = 0) {
  * @param {object} scope Scope
  * @param {Function} fn 回调
  * @param {number} [ms=0] 间隔
+ * @param {...*} args 透传给回调的实参
  * @returns {*} 定时器 id
  */
-function managedSetInterval(scope, fn, ms = 0) {
+function managedSetInterval(scope, fn, ms = 0, ...args) {
   const lc = scope._lc;
   const id = globalThis.setInterval(() => {
     try {
-      fn();
+      fn(...args);
     } catch (err) {
       handleError(err, { type: 'timer', lc });
     }
@@ -1042,6 +1172,39 @@ function addManagedListener(scope, target, type, fn, options) {
 // 职责：托管 fetch
 
 /**
+ * 合并 scope 取消信号与调用方传入的信号，任一取消都会中止请求。
+ * @param {object} scope Scope
+ * @param {AbortSignal} [userSignal] 调用方信号
+ * @returns {AbortSignal} 合并后的信号
+ */
+function mergeSignal(scope, userSignal) {
+  const scopeSignal = scope?.signal;
+  if (userSignal && userSignal !== scopeSignal && typeof AbortSignal !== 'undefined') {
+    if (typeof AbortSignal.any === 'function') {
+      return AbortSignal.any([scopeSignal, userSignal].filter(Boolean));
+    }
+    const controller = new AbortController();
+    const abort = (reason) => {
+      try {
+        controller.abort(reason);
+      } catch {
+        controller.abort();
+      }
+    };
+    for (const signal of [scopeSignal, userSignal]) {
+      if (!signal) continue;
+      if (signal.aborted) {
+        abort(signal.reason);
+        break;
+      }
+      signal.addEventListener('abort', () => abort(signal.reason), { once: true });
+    }
+    return controller.signal;
+  }
+  return userSignal ?? scopeSignal;
+}
+
+/**
  * 托管 fetch。
  * @param {object} scope Scope
  * @param {string|URL} url 地址
@@ -1052,7 +1215,10 @@ function managedFetch(scope, url, options = {}) {
   if (typeof globalThis.fetch !== 'function') {
     return Promise.reject(new Error('fetch is not available in this environment'));
   }
-  return globalThis.fetch(url, { ...options, signal: scope.signal });
+  return globalThis.fetch(url, {
+    ...options,
+    signal: mergeSignal(scope, options.signal),
+  });
 }
 
 // 职责：副作用作用域
@@ -1110,12 +1276,12 @@ function createScope(lc, parent = null) {
 
     onCleanup,
 
-    setTimeout(fn, ms) {
-      return managedSetTimeout(scope, fn, ms);
+    setTimeout(fn, ms, ...args) {
+      return managedSetTimeout(scope, fn, ms, ...args);
     },
 
-    setInterval(fn, ms) {
-      return managedSetInterval(scope, fn, ms);
+    setInterval(fn, ms, ...args) {
+      return managedSetInterval(scope, fn, ms, ...args);
     },
 
     addEventListener(target, type, fn, options) {
@@ -1302,8 +1468,6 @@ const ElemStatus = {
   UNMOUNTED: 'unmounted',
 };
 
-const states = new WeakMap();
-
 const ALLOWED = {
   [ElemStatus.IDLE]: new Set([ElemStatus.SYNC_DONE, ElemStatus.UNMOUNTED]),
   [ElemStatus.SYNC_DONE]: new Set([
@@ -1322,49 +1486,61 @@ const ALLOWED = {
 };
 
 /**
- * 获取元素状态。
- * @param {Element} el 元素
- * @returns {{ status: string, cancelled: boolean, asyncPromise?: Promise<*> }} 状态
+ * 创建实例级元素状态表。
+ * 不同 lifecycle 实例管同一元素时各有独立状态机，避免互相把对方推进到
+ * UNMOUNTED 导致 READY 迁移被拒；WeakMap 以元素为键，不阻止 GC。
+ * @returns {{ getState: Function, transition: Function, resetState: Function, setCancelled: Function }}
  */
-function getState(el) {
-  let state = states.get(el);
-  if (!state) {
-    state = { status: ElemStatus.IDLE, cancelled: false };
-    states.set(el, state);
+function createStateStore() {
+  const states = new WeakMap();
+
+  function getState(el) {
+    let state = states.get(el);
+    if (!state) {
+      state = { status: ElemStatus.IDLE, cancelled: false };
+      states.set(el, state);
+    }
+    return state;
   }
-  return state;
+
+  function transition(el, next) {
+    const state = getState(el);
+    if (state.status === next) return true;
+    if (!ALLOWED[state.status]?.has(next)) return false;
+    if (
+      next === ElemStatus.READY &&
+      state.status === ElemStatus.ASYNC_PENDING &&
+      state.cancelled
+    ) {
+      return false;
+    }
+    state.status = next;
+    if (next === ElemStatus.UNMOUNTED) state.cancelled = true;
+    if (next === ElemStatus.IDLE) state.cancelled = false;
+    return true;
+  }
+
+  function resetState(el) {
+    states.set(el, { status: ElemStatus.IDLE, cancelled: false });
+  }
+
+  function setCancelled(el, cancelled) {
+    getState(el).cancelled = !!cancelled;
+  }
+
+  return { getState, transition, resetState, setCancelled };
 }
+// 元素 -> 最近绑定的实例级状态表，供模块级兼容 API 路由到对应实例。
+const storeByEl = new WeakMap();
 
 /**
- * 校验并执行状态迁移。
+ * 为元素绑定实例级状态表（由元素管理器在绑定时调用）。
  * @param {Element} el 元素
- * @param {string} next 目标状态
- * @returns {boolean} 是否迁移成功
- */
-function transition(el, next) {
-  const state = getState(el);
-  if (state.status === next) return true;
-  if (!ALLOWED[state.status]?.has(next)) return false;
-  if (
-    next === ElemStatus.READY &&
-    state.status === ElemStatus.ASYNC_PENDING &&
-    state.cancelled
-  ) {
-    return false;
-  }
-  state.status = next;
-  if (next === ElemStatus.UNMOUNTED) state.cancelled = true;
-  if (next === ElemStatus.IDLE) state.cancelled = false;
-  return true;
-}
-
-/**
- * 重置元素状态为 idle。
- * @param {Element} el 元素
+ * @param {object} store 实例级状态表
  * @returns {void}
  */
-function resetState(el) {
-  states.set(el, { status: ElemStatus.IDLE, cancelled: false });
+function bindStateStore(el, store) {
+  if (el && store) storeByEl.set(el, store);
 }
 
 // 职责：元素生命周期管理
@@ -1400,6 +1576,8 @@ function createElementManager(lc) {
   const bindings = new WeakMap();
   const scopes = new WeakMap();
   const tracked = new Set();
+  const stateStore = createStateStore(); // 实例级元素状态机，避免跨实例串扰
+  const { getState, transition, resetState } = stateStore;
   let observer = null;
 
   function track(el) {
@@ -1637,6 +1815,7 @@ function createElementManager(lc) {
       context: options?.context ?? {},
     };
     bindings.set(el, record);
+    bindStateStore(el, stateStore);
     track(el);
     ensureScope(record);
     ensureObserver();
@@ -1682,11 +1861,16 @@ function createElementManager(lc) {
     forEachBound((el, record) => {
       if (!record) return;
       if (record.scope) record.scope.dispose();
+      unregisterRecordHooks(record);
+      // 彻底清除元素到 hook 的映射，避免 reset 后重新绑定时命中旧 record
+      // 而把新 hook 追加进旧 hookFns，导致旧副作用被静默重复执行。
+      record.hookFns.clear();
+      bindings.delete(el);
+      scopes.delete(el);
       resetState(el);
       record.connected = false;
       record.active = false;
       record.everMounted = false;
-      record.hookIds = [];
     });
     tracked.clear();
   }
@@ -1882,9 +2066,42 @@ const RESOURCE_TAGS = new Set([
   'VIDEO',
   'AUDIO',
   'SOURCE',
+  // SVG 内的 <image> 等元素 tagName 为小写，需按大写归一后匹配
+  'IMAGE',
 ]);
 
-const RESOURCE_EVENT_HANDLED$1 = Symbol.for('lifecycle-kit.resourceLoadHandled');
+// 每个实例独立的已处理事件标记表，避免 Symbol.for 全局标记导致
+// 第二个实例的 resourceLoaded 被第一个实例拦掉。WeakMap 以 Event 为键，随事件回收。
+const handledByLc = new WeakMap();
+function handledSetFor(lc) {
+  const key = lc && (typeof lc === 'object' || typeof lc === 'function') ? lc : globalThis;
+  let set = handledByLc.get(key);
+  if (!set) {
+    set = new WeakSet();
+    handledByLc.set(key, set);
+  }
+  return set;
+}
+
+/**
+ * 判断某个资源 load 事件是否已被当前实例处理过。
+ * @param {Event} e 事件
+ * @param {object} lc 生命周期实例
+ * @returns {boolean} 是否已处理
+ */
+function isResourceHandled(e, lc) {
+  return handledSetFor(lc).has(e);
+}
+
+/**
+ * 标记某个资源 load 事件已被当前实例处理。
+ * @param {Event} e 事件
+ * @param {object} lc 生命周期实例
+ * @returns {void}
+ */
+function markResourceHandled(e, lc) {
+  handledSetFor(lc).add(e);
+}
 
 /**
  * 绑定资源加载事件。
@@ -1895,18 +2112,20 @@ const RESOURCE_EVENT_HANDLED$1 = Symbol.for('lifecycle-kit.resourceLoadHandled')
 function bindResources(root, lc) {
   if (!root) return;
   const scope = lc.scope();
+  const handled = handledSetFor(lc);
 
   scope.addEventListener(
     root,
     'load',
     (e) => {
       const el = e.target;
-      if (!el || !RESOURCE_TAGS.has(el.tagName)) return;
-      if (e[RESOURCE_EVENT_HANDLED$1]) return;
-      e[RESOURCE_EVENT_HANDLED$1] = true;
+      const tag = el?.tagName ? String(el.tagName).toUpperCase() : '';
+      if (!el || !RESOURCE_TAGS.has(tag)) return;
+      if (handled.has(e)) return;
+      handled.add(e);
       lc.run('resourceLoaded', {
         el,
-        type: el.tagName.toLowerCase(),
+        type: tag.toLowerCase(),
         url: el.currentSrc || el.src || el.href || '',
         raw: e,
       });
@@ -2325,7 +2544,6 @@ function bindContentVis(root, lc) {
 
 // 职责：懒加载资源事件
 
-const RESOURCE_EVENT_HANDLED = Symbol.for('lifecycle-kit.resourceLoadHandled');
 
 /**
  * 绑定懒加载资源事件。
@@ -2343,8 +2561,8 @@ function bindLazy(root, lc) {
       if (!el || typeof el.getAttribute !== 'function') return;
       if (el.getAttribute('loading') !== 'lazy') return;
       if (el.tagName !== 'IMG' && el.tagName !== 'IFRAME') return;
-      if (e[RESOURCE_EVENT_HANDLED]) return;
-      e[RESOURCE_EVENT_HANDLED] = true;
+      if (isResourceHandled(e, lc)) return;
+      markResourceHandled(e, lc);
       lc.run('resourceLoaded', {
         el,
         type: el.tagName.toLowerCase(),
@@ -2357,16 +2575,16 @@ function bindLazy(root, lc) {
   root.querySelectorAll('img[loading="lazy"], iframe[loading="lazy"]').forEach((el) => {
     if (el.tagName === 'IMG' && el.complete) return;
     const scope = lc.scopeOf(el) ?? lc.scope();
-    scope.addEventListener(
-      el,
-      'load',
-      (e) => {
-        if (e?.[RESOURCE_EVENT_HANDLED]) return;
-        if (e) e[RESOURCE_EVENT_HANDLED] = true;
-        lc.run('resourceLoaded', { el, type: el.tagName.toLowerCase(), raw: e });
-      },
-      { once: true },
-    );
+      scope.addEventListener(
+        el,
+        'load',
+        (e) => {
+          if (isResourceHandled(e, lc)) return;
+          if (e) markResourceHandled(e, lc);
+          lc.run('resourceLoaded', { el, type: el.tagName.toLowerCase(), raw: e });
+        },
+        { once: true },
+      );
   });
 }
 
@@ -2699,7 +2917,21 @@ function createBoot(lc) {
 
 // 职责：属性代理
 
-const proxyMap = new WeakMap();
+// 代理表按 lifecycle 实例隔离：否则第一个实例占坑后，其它实例拿到同一个 Proxy，
+// propChanged 只会派发给第一个实例，与全库宣称的"实例隔离"矛盾。
+const proxyByLc = new WeakMap();
+
+function cacheFor(lc) {
+  const key = lc && (typeof lc === 'object' || typeof lc === 'function')
+    ? lc
+    : globalThis;
+  let map = proxyByLc.get(key);
+  if (!map) {
+    map = new WeakMap();
+    proxyByLc.set(key, map);
+  }
+  return map;
+}
 
 /**
  * 为元素创建属性代理。
@@ -2708,6 +2940,7 @@ const proxyMap = new WeakMap();
  * @returns {Proxy} 属性代理
  */
 function createPropProxy(el, lc) {
+  const proxyMap = cacheFor(lc);
   if (proxyMap.has(el)) return proxyMap.get(el);
 
   const target = {};
@@ -2788,6 +3021,8 @@ function policyCacheFor(lc) {
 /** 整段移除（含子节点）的危险标签。 */
 const DROP_TAGS = new Set([
   'script', 'style', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'form', 'noscript',
+  // noembed / noframes 的内容在浏览器里会被当作原始文本再解析，不能解包保留子节点
+  'noembed', 'noframes', 'plaintext', 'xmp',
 ]);
 
 /** 允许保留的标签白名单（不在白名单的标签解包，仅保留安全子节点与文本）。 */
@@ -2999,8 +3234,9 @@ function safeHTML(scope, el, html, options) {
   if (!el) return;
   const resolved = resolveOptions(scope, options);
   const policy = getPolicy(resolved, resolved.lc);
-  const clean = sanitizeHTML(html);
-  const content = policy ? policy.createHTML(clean) : clean;
+  // 统一两条路径且各只净化一次：policy.createHTML 内部已调用 sanitizeHTML，
+  // 因此有 policy 时直接传原始 html，避免先 sanitizeHTML 再被 policy 二次解析。
+  const content = policy ? policy.createHTML(html) : sanitizeHTML(html);
   el.innerHTML = content;
   if (resolved.clearOnDispose && scope && typeof scope.onCleanup === 'function') {
     scope.onCleanup(() => {
@@ -3036,29 +3272,54 @@ function safeSetAttribute(scope, el, name, value, options) {
  * beforeTransition 为 async kind，必须 await 后再调用 updateFn，
  * 避免异步 hook 与更新函数竞态。
  *
+ * 两个分支（支持/不支持 View Transitions API）均返回 updateFn 的结果，
+ * 且 afterTransition 的 raw 字段统一为 updateFn 的结果；updateFn 失败时
+ * 向上抛出错误、不派发 afterTransition，避免吞错。
+ *
  * @param {object} lc 生命周期实例
  * @returns {Function} lc.viewTransition
  */
 function bindViewTransition(lc) {
   lc.viewTransition = async function viewTransition(updateFn) {
     const doc = typeof document !== 'undefined' ? document : null;
-    if (!doc || typeof doc.startViewTransition !== 'function') {
+
+    async function runUpdate() {
       await lc.run('beforeTransition', { updateFn, raw: updateFn });
       const result = await updateFn();
       lc.run('transitionUpdate', { updateFn, result, raw: result });
-      lc.run('afterTransition', { updateFn, raw: updateFn });
       return result;
     }
 
-    const transition = doc.startViewTransition(async () => {
-      await lc.run('beforeTransition', { updateFn, raw: updateFn });
-      const result = await updateFn();
-      lc.run('transitionUpdate', { updateFn, result, raw: result });
+    if (!doc || typeof doc.startViewTransition !== 'function') {
+      const result = await runUpdate();
+      lc.run('afterTransition', { updateFn, result, raw: result });
       return result;
+    }
+
+    let updateError = null;
+    let result;
+    const transition = doc.startViewTransition(async () => {
+      try {
+        result = await runUpdate();
+        return result;
+      } catch (err) {
+        // 记录 updateFn / hook 的真实失败，避免 transition.finished 仍 resolve 时吞错
+        updateError = err;
+        throw err;
+      }
     });
-    await transition.finished;
-    lc.run('afterTransition', { updateFn, raw: transition });
-    return transition;
+
+    let finishedError = null;
+    try {
+      await transition.finished;
+    } catch (err) {
+      finishedError = err;
+    }
+    // 优先抛出 updateFn 的失败；否则若动画本身失败则同样向调用方暴露
+    if (updateError) throw updateError;
+    if (finishedError) throw finishedError;
+    lc.run('afterTransition', { updateFn, result, raw: result });
+    return result;
   };
   return lc.viewTransition;
 }

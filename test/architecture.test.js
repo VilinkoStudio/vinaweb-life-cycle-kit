@@ -9,6 +9,22 @@ import { sanitizeHTML, getTrustedTypesPolicy } from '../src/native/trusted-types
 import { resolveRef } from '../src/api/declarative.js';
 import { getInternals } from '../src/core/internals.js';
 
+const ORIGINAL_GLOBALS = {
+  window: globalThis.window,
+  document: globalThis.document,
+  MutationObserver: globalThis.MutationObserver,
+};
+
+function restoreGlobals() {
+  for (const [key, value] of Object.entries(ORIGINAL_GLOBALS)) {
+    if (value === undefined) delete globalThis[key];
+    else globalThis[key] = value;
+  }
+}
+
+// 每个用例结束后还原全局 DOM，消除同文件内用例的隐式执行顺序依赖。
+test.afterEach(restoreGlobals);
+
 function makeDOM() {
   const win = new Window({ url: 'http://localhost/' });
   globalThis.window = win;
@@ -63,6 +79,7 @@ test('Trusted Types policy 按实例缓存隔离', () => {
 });
 
 test('sanitizeHTML 白名单净化：抗标签重构、事件属性、危险协议', () => {
+  makeDOM();
   const cases = [
     ['<img src=x onerror=alert(1)>', '<img src="x">'],
     ['<a href="javascript:void(0)">x</a>', '<a href="">x</a>'],

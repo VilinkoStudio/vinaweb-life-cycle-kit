@@ -1,5 +1,4 @@
 // 职责：错误收集与上报（按实例隔离，避免多实例互相污染）
-import { configureMetrics } from './metrics.js';
 
 /** 错误队列默认保留上限，避免长期运行或高频报错时无界增长导致内存泄漏。 */
 export const DEFAULT_MAX_ERRORS = 100;
@@ -81,9 +80,7 @@ export function handleError(err, ctx) {
   // 不在此处 throw 中断调度遍历，以保证后续 hook 与清理链收敛，与 Scope.dispose 容错语义一致。
 }
 
-export function setupErrorHandlers(options, registry) {
-  configureErrors(options);
-  configureMetrics(options);
+export function setupErrorHandlers(options) {
   const sink = getReportQueue(options.lc);
   return () => {
     sink.length = 0;

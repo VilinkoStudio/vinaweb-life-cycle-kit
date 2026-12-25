@@ -1,6 +1,6 @@
 // 职责：懒加载资源事件
 
-const RESOURCE_EVENT_HANDLED = Symbol.for('lifecycle-kit.resourceLoadHandled');
+import { isResourceHandled, markResourceHandled } from '../dom/resources.js';
 
 /**
  * 绑定懒加载资源事件。
@@ -18,8 +18,8 @@ export function bindLazy(root, lc) {
       if (!el || typeof el.getAttribute !== 'function') return;
       if (el.getAttribute('loading') !== 'lazy') return;
       if (el.tagName !== 'IMG' && el.tagName !== 'IFRAME') return;
-      if (e[RESOURCE_EVENT_HANDLED]) return;
-      e[RESOURCE_EVENT_HANDLED] = true;
+      if (isResourceHandled(e, lc)) return;
+      markResourceHandled(e, lc);
       lc.run('resourceLoaded', {
         el,
         type: el.tagName.toLowerCase(),
@@ -32,15 +32,15 @@ export function bindLazy(root, lc) {
   root.querySelectorAll('img[loading="lazy"], iframe[loading="lazy"]').forEach((el) => {
     if (el.tagName === 'IMG' && el.complete) return;
     const scope = lc.scopeOf(el) ?? lc.scope();
-    scope.addEventListener(
-      el,
-      'load',
-      (e) => {
-        if (e?.[RESOURCE_EVENT_HANDLED]) return;
-        if (e) e[RESOURCE_EVENT_HANDLED] = true;
-        lc.run('resourceLoaded', { el, type: el.tagName.toLowerCase(), raw: e });
-      },
-      { once: true },
-    );
+      scope.addEventListener(
+        el,
+        'load',
+        (e) => {
+          if (isResourceHandled(e, lc)) return;
+          if (e) markResourceHandled(e, lc);
+          lc.run('resourceLoaded', { el, type: el.tagName.toLowerCase(), raw: e });
+        },
+        { once: true },
+      );
   });
 }

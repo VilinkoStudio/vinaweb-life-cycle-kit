@@ -4,6 +4,20 @@
  * 内置 hook 类型 -> 执行 kind 映射。
  * @type {Record<string, 'sync' | 'deferred' | 'async'>}
  */
+/** 合法的执行 kind。 */
+export const VALID_HOOK_KINDS = new Set(['sync', 'deferred', 'async']);
+
+/**
+ * 规范化 kind，非法值回退到 'sync' 并返回是否合法。
+ * @param {*} kind kind 值
+ * @returns {{ kind: 'sync'|'deferred'|'async', valid: boolean }}
+ */
+export function normalizeHookKind(kind) {
+  return VALID_HOOK_KINDS.has(kind)
+    ? { kind, valid: true }
+    : { kind: 'sync', valid: false };
+}
+
 export const HOOK_KINDS = {
   ready: 'sync',
   resourcesLoaded: 'async',
@@ -68,7 +82,11 @@ export function createHookKindStore() {
   return {
     define(type, kind = 'sync', timeout) {
       if (typeof type !== 'string' || !type) return;
-      kinds[type] = kind;
+      const normalized = normalizeHookKind(kind);
+      if (!normalized.valid) {
+        console.warn(`[lifecycle-kit] 忽略非法 hook kind "${String(kind)}"（type="${type}"），回退为 "sync"`);
+      }
+      kinds[type] = normalized.kind;
       if (typeof timeout === 'number') timeouts[type] = timeout;
       else delete timeouts[type];
     },
@@ -113,7 +131,12 @@ export function defineHookKind(type, kind = 'sync', timeout, store) {
     store.define(type, kind, timeout);
     return;
   }
-  CUSTOM_HOOK_KINDS[type] = kind;
+  if (typeof type !== 'string' || !type) return;
+  const normalized = normalizeHookKind(kind);
+  if (!normalized.valid) {
+    console.warn(`[lifecycle-kit] 忽略非法 hook kind "${String(kind)}"（type="${type}"），回退为 "sync"`);
+  }
+  CUSTOM_HOOK_KINDS[type] = normalized.kind;
   if (typeof timeout === 'number') CUSTOM_HOOK_TIMEOUTS[type] = timeout;
 }
 

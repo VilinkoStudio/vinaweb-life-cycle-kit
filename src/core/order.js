@@ -75,7 +75,7 @@ export function sortHooks(hooks, typeOrDirection = 'down') {
     }
   }
 
-  const indexed = list.map((hook, index) => ({ hook, index, depth: depths.get(hook) ?? 0 }));
+  const indexed = list.map((hook) => ({ hook, depth: depths.get(hook) ?? 0 }));
   indexed.sort((a, b) => {
     const pa = a.hook.options?.priority ?? 100;
     const pb = b.hook.options?.priority ?? 100;

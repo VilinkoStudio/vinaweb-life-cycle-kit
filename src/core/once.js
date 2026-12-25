@@ -4,7 +4,7 @@
  * 创建实例级 once 标记表。
  * 不同实例的 hookId 均从 1 开始，若共享全局 marks 会对同一元素误判"已执行"，
  * 因此标记表必须按实例隔离；WeakMap 键为元素或函数对象，不阻止 GC。
- * @returns {{ hasRun: Function, markRun: Function, shouldRunOnce: Function, clear: Function }}
+ * @returns {{ hasRun: Function, markRun: Function, unmarkRun: Function, shouldRunOnce: Function, clear: Function }}
  */
 export function createOnceStore() {
   let marks = new WeakMap();
@@ -25,6 +25,12 @@ export function createOnceStore() {
     ids.add(hookId);
   }
 
+  function unmarkRun(key, hookId) {
+    if (!key || (typeof key !== 'object' && typeof key !== 'function')) return;
+    const ids = marks.get(key);
+    if (ids) ids.delete(hookId);
+  }
+
   function clear() {
     // WeakMap 不可枚举，整体替换引用即可释放全部旧标记，由 GC 回收
     marks = new WeakMap();
@@ -33,6 +39,7 @@ export function createOnceStore() {
   return {
     hasRun,
     markRun,
+    unmarkRun,
     clear,
     shouldRunOnce(key, hookId) {
       if (hasRun(key, hookId)) return false;
@@ -67,6 +74,24 @@ function markRun(key, hookId, store) {
     marks.set(key, ids);
   }
   ids.add(hookId);
+}
+
+/**
+ * 撤销一次性 hook 的执行标记。
+ * 当 hook 抛错或超时时调用，避免 once hook 因一次失败而永久失效、无法重试。
+ * @param {object} key 元素或 hook 引用
+ * @param {number|string} hookId hook 标识
+ * @param {object} [store] 实例级标记表
+ * @returns {void}
+ */
+export function unmarkOnce(key, hookId, store) {
+  if (store) {
+    store.unmarkRun?.(key, hookId);
+    return;
+  }
+  if (!key || (typeof key !== 'object' && typeof key !== 'function')) return;
+  const ids = marks.get(key);
+  if (ids) ids.delete(hookId);
 }
 
 /**

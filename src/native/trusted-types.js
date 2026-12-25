@@ -23,6 +23,8 @@ function policyCacheFor(lc) {
 /** 整段移除（含子节点）的危险标签。 */
 const DROP_TAGS = new Set([
   'script', 'style', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'form', 'noscript',
+  // noembed / noframes 的内容在浏览器里会被当作原始文本再解析，不能解包保留子节点
+  'noembed', 'noframes', 'plaintext', 'xmp',
 ]);
 
 /** 允许保留的标签白名单（不在白名单的标签解包，仅保留安全子节点与文本）。 */
@@ -243,8 +245,9 @@ export function safeHTML(scope, el, html, options) {
   if (!el) return;
   const resolved = resolveOptions(scope, options);
   const policy = getPolicy(resolved, resolved.lc);
-  const clean = sanitizeHTML(html);
-  const content = policy ? policy.createHTML(clean) : clean;
+  // 统一两条路径且各只净化一次：policy.createHTML 内部已调用 sanitizeHTML，
+  // 因此有 policy 时直接传原始 html，避免先 sanitizeHTML 再被 policy 二次解析。
+  const content = policy ? policy.createHTML(html) : sanitizeHTML(html);
   el.innerHTML = content;
   if (resolved.clearOnDispose && scope && typeof scope.onCleanup === 'function') {
     scope.onCleanup(() => {

@@ -13,7 +13,14 @@ export function createRegistry() {
 
     add(type, fn, options = {}) {
       if (typeof fn !== 'function') return null;
-      const hook = { id: ++seq, type, fn, options: { ...options }, seq };
+      const id = ++seq;
+      // 排序键 seq 允许用户通过 options.seq 指定；id 仍保持内部唯一自增，
+      // 用于 remove / once 标记，避免用户 seq 冲突破坏身份标识。
+      const hookSeq =
+        typeof options.seq === 'number' && Number.isFinite(options.seq)
+          ? options.seq
+          : seq;
+      const hook = { id, type, fn, options: { ...options }, seq: hookSeq };
       let list = hooks.get(type);
       if (!list) {
         list = [];

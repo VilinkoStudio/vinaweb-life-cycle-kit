@@ -57,12 +57,12 @@ export function createScope(lc, parent = null) {
 
     onCleanup,
 
-    setTimeout(fn, ms) {
-      return managedSetTimeout(scope, fn, ms);
+    setTimeout(fn, ms, ...args) {
+      return managedSetTimeout(scope, fn, ms, ...args);
     },
 
-    setInterval(fn, ms) {
-      return managedSetInterval(scope, fn, ms);
+    setInterval(fn, ms, ...args) {
+      return managedSetInterval(scope, fn, ms, ...args);
     },
 
     addEventListener(target, type, fn, options) {

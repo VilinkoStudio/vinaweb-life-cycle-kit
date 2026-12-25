@@ -1,9 +1,8 @@
 // 职责：元素生命周期管理
 
 import {
-  getState,
-  transition,
-  resetState,
+  createStateStore,
+  bindStateStore,
   ElemStatus,
 } from '../runtime/element-state.js';
 import {
@@ -43,6 +42,8 @@ export function createElementManager(lc) {
   const bindings = new WeakMap();
   const scopes = new WeakMap();
   const tracked = new Set();
+  const stateStore = createStateStore(); // 实例级元素状态机，避免跨实例串扰
+  const { getState, transition, resetState } = stateStore;
   let observer = null;
 
   function track(el) {
@@ -280,6 +281,7 @@ export function createElementManager(lc) {
       context: options?.context ?? {},
     };
     bindings.set(el, record);
+    bindStateStore(el, stateStore);
     track(el);
     ensureScope(record);
     ensureObserver();
@@ -325,11 +327,16 @@ export function createElementManager(lc) {
     forEachBound((el, record) => {
       if (!record) return;
       if (record.scope) record.scope.dispose();
+      unregisterRecordHooks(record);
+      // 彻底清除元素到 hook 的映射，避免 reset 后重新绑定时命中旧 record
+      // 而把新 hook 追加进旧 hookFns，导致旧副作用被静默重复执行。
+      record.hookFns.clear();
+      bindings.delete(el);
+      scopes.delete(el);
       resetState(el);
       record.connected = false;
       record.active = false;
       record.everMounted = false;
-      record.hookIds = [];
     });
     tracked.clear();
   }

@@ -160,10 +160,26 @@ test('调度器：priority 与注册顺序决定执行顺序', () => {
   const order = [];
   registry.add('mount', () => order.push('b'), { priority: 200 });
   registry.add('mount', () => order.push('a'), { priority: 100 });
-  registry.add('mount', () => order.push('c'), { priority: 100, seq: 99 });
+  registry.add('mount', () => order.push('c'), { priority: 100 });
   const scheduler = createScheduler(registry, { ssr: true, hookTimeout: 100 });
   scheduler.runSync('mount', {});
   assert.deepEqual(order, ['a', 'c', 'b']);
+});
+
+test('调度器：options.seq 真正参与同优先级排序，且 id 仍保持唯一自增', () => {
+  const registry = createRegistry();
+  const order = [];
+  // 注册顺序 b -> a -> c，但用 seq 让 c 最先、a 次之、b 最后
+  const idB = registry.add('mount', () => order.push('b'), { priority: 100, seq: 30 });
+  const idA = registry.add('mount', () => order.push('a'), { priority: 100, seq: 20 });
+  const idC = registry.add('mount', () => order.push('c'), { priority: 100, seq: 10 });
+  assert.equal(idB, 1);
+  assert.equal(idA, 2);
+  assert.equal(idC, 3);
+  const scheduler = createScheduler(registry, { ssr: true, hookTimeout: 100 });
+  scheduler.runSync('mount', {});
+  assert.deepEqual(order, ['c', 'a', 'b']);
+  assert.equal(registry.remove('mount', idA), true);
 });
 
 test('onMetric：超时 hook 的 status 为 timeout 而非 complete', async () => {
