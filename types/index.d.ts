@@ -94,6 +94,9 @@ export interface Scope {
   requestIdleCallback(fn: (deadline: IdleDeadline) => void, options?: { timeout?: number }): number;
   postTask<T>(fn: () => T, priority?: 'user-blocking' | 'user-visible' | 'background'): Promise<T>;
   createChild(): Scope;
+  /** 从父 scope 的 children 列表移除自身，切断资源释放后的强引用链。 */
+  detach(): void;
+  removeChild(child: Scope): void;
   /** 释放作用域资源，返回清理期间发生的错误列表（空数组表示全部成功）。 */
   dispose(): unknown[];
 }

@@ -13,7 +13,6 @@ import { bindStreaming } from '../native/streaming.js';
 import { bindContentVis } from '../native/content-vis.js';
 import { bindLazy } from '../native/lazy.js';
 import { bindPicture } from '../native/picture.js';
-import { bindViewTransition } from '../native/view-transition.js';
 import { scanDeclarative, resetDeclarative } from './declarative.js';
 
 /**
@@ -40,7 +39,6 @@ export function createBoot(lc) {
     bindLazy(document, lc);
     bindPicture(document, lc);
     bindVisibility(lc);
-    bindViewTransition(lc);
   }
 
   function handleReady() {

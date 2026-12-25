@@ -27,13 +27,44 @@ function normalizeHooks(hooks) {
 
 /**
  * 创建元素生命周期管理器。
+ *
+ * 内存不变量：
+ * - bindings/scopes 使用 WeakMap，以 DOM 元素为弱键，避免库长期强引用已脱离文档的元素；
+ * - tracked 仅保存 WeakRef(el)，可枚举但不阻止 GC，遍历时清理已回收的引用；
+ * - 元素 scope 释放时调用 scope.detach() 从 rootScope.children 移除，
+ *   切断「rootScope -> 子 scope -> cleanup 闭包 -> record -> el」的强引用链；
+ * - registry 中该元素的 hook 在 scope cleanup 中一并注销。
+ * 元素只要仍在 DOM 或仍被外部引用就会保留绑定，因此移除后重新插入仍可 remount。
+ *
  * @param {object} lc 生命周期实例
  * @returns {object} 管理器
  */
 export function createElementManager(lc) {
-  const bindings = new Map();
-  const scopes = new Map();
+  const bindings = new WeakMap();
+  const scopes = new WeakMap();
+  const tracked = new Set();
   let observer = null;
+
+  function track(el) {
+    if (typeof WeakRef === 'function') tracked.add(new WeakRef(el));
+    else tracked.add(el);
+  }
+
+  function deref(entry) {
+    return typeof WeakRef === 'function' && entry instanceof WeakRef ? entry.deref() : entry;
+  }
+
+  /** 遍历仍存活的绑定元素，并顺带回收已被 GC 的 WeakRef。 */
+  function forEachBound(fn) {
+    for (const entry of tracked) {
+      const el = deref(entry);
+      if (!el) {
+        tracked.delete(entry);
+        continue;
+      }
+      fn(el, bindings.get(el));
+    }
+  }
 
   function registerRecordHooks(record) {
     for (const [type, fns] of record.hookFns) {
@@ -54,6 +85,13 @@ export function createElementManager(lc) {
     record.hookIds = [];
   }
 
+  /** 将状态机回退到 target 后强制迁移，集中处理 4 处重复的回退逻辑。 */
+  function forceTransition(el, target) {
+    if (transition(el, target)) return true;
+    resetState(el);
+    return transition(el, target);
+  }
+
   function ensureScope(record) {
     if (record.scope && !record.scope.disposed) return record.scope;
     const scope = lc.scope().createChild();
@@ -69,10 +107,7 @@ export function createElementManager(lc) {
       ) {
         const state = getState(record.el);
         state.cancelled = true;
-        if (!transition(record.el, ElemStatus.UNMOUNTED)) {
-          resetState(record.el);
-          transition(record.el, ElemStatus.UNMOUNTED);
-        }
+        forceTransition(record.el, ElemStatus.UNMOUNTED);
         getState(record.el).cancelled = true;
         getInternals(lc).scheduler.run('unmount', {
           ...record.context,
@@ -85,6 +120,8 @@ export function createElementManager(lc) {
       record.connected = !!record.el.isConnected;
       if (record.scope === scope) record.scope = null;
       if (scopes.get(record.el) === scope) scopes.delete(record.el);
+      // 从 rootScope.children 移除，切断父级对已释放 scope 的强引用
+      scope.detach();
     });
     return scope;
   }
@@ -98,12 +135,13 @@ export function createElementManager(lc) {
 
   function syncConnections() {
     // 所有元素均已解绑时断开观察器，避免对大型 DOM 树的持续开销
-    if (bindings.size === 0) {
+    if (tracked.size === 0) {
       releaseObserver();
       return;
     }
-    for (const record of bindings.values()) {
-      const connected = !!record.el.isConnected;
+    forEachBound((el, record) => {
+      if (!record) return;
+      const connected = !!el.isConnected;
       if (connected && !record.connected) {
         record.connected = true;
         mountRecord(record);
@@ -111,7 +149,7 @@ export function createElementManager(lc) {
         record.connected = false;
         unmountRecord(record);
       }
-    }
+    });
   }
 
   function ensureObserver() {
@@ -140,9 +178,7 @@ export function createElementManager(lc) {
     }
 
     const isRemount = record.everMounted || status === ElemStatus.UNMOUNTED;
-    if (isRemount) {
-      resetState(el);
-    } else if (status === ElemStatus.ERROR || status === ElemStatus.UNMOUNTED) {
+    if (isRemount || status === ElemStatus.ERROR) {
       resetState(el);
     }
 
@@ -154,10 +190,7 @@ export function createElementManager(lc) {
       transition(el, ElemStatus.READY);
     };
 
-    if (!transition(el, ElemStatus.SYNC_DONE)) {
-      resetState(el);
-      if (!transition(el, ElemStatus.SYNC_DONE)) return;
-    }
+    if (!forceTransition(el, ElemStatus.SYNC_DONE)) return;
     ensureScope(record);
     record.everMounted = true;
 
@@ -187,10 +220,7 @@ export function createElementManager(lc) {
     const wasMounted = record.everMounted || state.status !== ElemStatus.IDLE;
     state.cancelled = true;
     if (state.status !== ElemStatus.UNMOUNTED) {
-      if (!transition(el, ElemStatus.UNMOUNTED)) {
-        resetState(el);
-        transition(el, ElemStatus.UNMOUNTED);
-      }
+      forceTransition(el, ElemStatus.UNMOUNTED);
     }
     getState(el).cancelled = true;
     if (wasMounted && record.active) {
@@ -250,6 +280,7 @@ export function createElementManager(lc) {
       context: options?.context ?? {},
     };
     bindings.set(el, record);
+    track(el);
     ensureScope(record);
     ensureObserver();
 
@@ -291,16 +322,16 @@ export function createElementManager(lc) {
 
   function reset() {
     releaseObserver();
-    for (const record of bindings.values()) {
+    forEachBound((el, record) => {
+      if (!record) return;
       if (record.scope) record.scope.dispose();
-      resetState(record.el);
+      resetState(el);
       record.connected = false;
       record.active = false;
       record.everMounted = false;
       record.hookIds = [];
-    }
-    bindings.clear();
-    scopes.clear();
+    });
+    tracked.clear();
   }
 
   return {

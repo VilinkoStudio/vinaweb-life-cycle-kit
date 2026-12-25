@@ -16,6 +16,7 @@ import {
   DEFERRED_PENDING,
   ON_DEFERRED_SETTLED,
 } from './symbols.js';
+import { getInternals } from './internals.js';
 
 /**
  * 静态判断函数是否为原生 async 函数。
@@ -61,13 +62,17 @@ export function createScheduler(registry, options = {}) {
     options.logger && typeof options.logger.warn === 'function'
       ? options.logger
       : createLogger(instanceOptions);
+  // 实例级隔离状态：自定义 hook 类型表与 once 标记表
+  const internals = getInternals(lc);
+  const hookKinds = options.hookKinds ?? internals?.hookKinds ?? null;
+  const onceStore = options.onceStore ?? internals?.onceStore ?? null;
 
   function now() {
     return globalThis.performance?.now?.() ?? Date.now();
   }
 
   function timeoutFor(type) {
-    return getHookTimeout(type) ?? instanceOptions.hookTimeout ?? 3000;
+    return getHookTimeout(type, hookKinds) ?? instanceOptions.hookTimeout ?? 3000;
   }
 
   function collect(type, context) {
@@ -92,7 +97,7 @@ export function createScheduler(registry, options = {}) {
       (typeof el === 'object' || typeof el === 'function')
         ? el
         : hook;
-    return shouldRunOnce(key, hook.id);
+    return shouldRunOnce(key, hook.id, onceStore);
   }
 
   function report(hook, context, err) {
@@ -188,19 +193,27 @@ export function createScheduler(registry, options = {}) {
       const end = now();
       metric(hook, start, end, failed ? 'error' : 'complete');
       if (isPromise(result)) {
-        // 允许 sync hook 执行异步逻辑；同步部分立即执行，Promise settle 后再收敛 signal 与清理
+        // 允许 sync hook 执行异步逻辑；同步部分立即执行，Promise settle 后再收敛
+        // signal、清理与桥接事件，与 runDeferred 的异步 hook 事件时序保持一致。
+        // 返回值仅包含同步结果，异步结果通过 onMetric / 桥接事件传递。
         Promise.resolve(result).then(
-          () => finish('complete'),
+          () => {
+            finish('complete');
+            emitBridgeEvent(lc, type, context);
+          },
           (err) => {
             finish('error');
             report(hook, hookContext, err);
+            emitBridgeEvent(lc, type, context);
           },
         );
-      } else if (!failed) {
-        finish('complete');
-        results.push(result);
+      } else {
+        if (!failed) {
+          finish('complete');
+          results.push(result);
+        }
+        emitBridgeEvent(lc, type, context);
       }
-      emitBridgeEvent(lc, type, context);
     }
     return results;
   }
@@ -339,7 +352,7 @@ export function createScheduler(registry, options = {}) {
   }
 
   function run(type, context = {}) {
-    const kind = getHookKind(type);
+    const kind = getHookKind(type, hookKinds);
     if (kind === 'async') return runAsync(type, context);
     if (kind === 'deferred') return runDeferred(type, context);
     return runSync(type, context);

@@ -3,7 +3,8 @@
 import { createRegistry } from './core/hook-registry.js';
 import { createScheduler, isPromise } from './core/scheduler.js';
 import { createLogger } from './core/logger.js';
-import { HOOK_KINDS, defineHookKind } from './core/hook-kind.js';
+import { HOOK_KINDS, defineHookKind, createHookKindStore } from './core/hook-kind.js';
+import { createOnceStore } from './core/once.js';
 import {
   handleError,
   configureErrors,
@@ -71,6 +72,9 @@ export function createLifecycle(userOptions = {}) {
   configureErrors(options);
   configureMetrics(options);
   const registry = createRegistry();
+  // 实例级隔离状态，避免多实例共享全局可变表导致串号或污染
+  const hookKinds = createHookKindStore();
+  const onceStore = createOnceStore();
   let rootScope = null;
   let manager = null;
   let contract = null;
@@ -227,10 +231,12 @@ export function createLifecycle(userOptions = {}) {
   }
 
   function defineHook(type, definition = {}) {
-    defineHookKind(type, definition.kind ?? 'sync', definition.timeout);
+    defineHookKind(type, definition.kind ?? 'sync', definition.timeout, hookKinds);
   }
 
   function element(el, hooks, elementOptions = {}) {
+    // SSR/无 el 时创建 root 的子 scope：它进入 rootScope.children，
+    // reset() 中 rootScope.dispose() 会递归 dispose 所有子 scope，清理路径明确。
     if (!el) return root().createChild();
     if (domDisabled) {
       warnSSR('element', logger);
@@ -299,6 +305,9 @@ export function createLifecycle(userOptions = {}) {
     clearNamespaces();
     // 仅显式要求时清空 hook 注册表，避免清空用户通过 on/once/register 注册的 hook
     if (resetOptions.clearHooks) registry.clear();
+    // 回收本实例的自定义 hook 类型与 once 标记，避免自定义定义无法回收
+    hookKinds.clear();
+    onceStore.clear();
     clearReportQueue(lc);
     rootScope = createScope(lc, null);
     if (options.autoBoot && !options.ssr) bootState?.boot();
@@ -330,8 +339,8 @@ export function createLifecycle(userOptions = {}) {
   };
 
   rootScope = createScope(lc, null);
-  scheduler = createScheduler(registry, { lc, logger });
-  setInternals(lc, { registry, scheduler, logger });
+  scheduler = createScheduler(registry, { lc, logger, hookKinds, onceStore });
+  setInternals(lc, { registry, scheduler, logger, hookKinds, onceStore });
   manager = createElementManager(lc);
   contract = createContract(lc, manager);
   bootState = createBoot(lc);

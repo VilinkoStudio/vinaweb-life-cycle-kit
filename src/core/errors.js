@@ -1,8 +1,6 @@
 // 职责：错误收集与上报（按实例隔离，避免多实例互相污染）
 import { configureMetrics } from './metrics.js';
 
-let defaultOptions = {};
-let defaultConfigured = false;
 /** 错误队列默认保留上限，避免长期运行或高频报错时无界增长导致内存泄漏。 */
 export const DEFAULT_MAX_ERRORS = 100;
 /** 无实例时的默认错误队列（向后兼容导出）。 */
@@ -27,15 +25,10 @@ function appendError(queue, payload, max) {
 }
 
 /**
- * 配置兜底错误处理选项；仅首次生效，避免后创建的实例覆盖前一个实例的默认配置。
- * 各实例通过自身的 options 隔离，互不干扰。
+ * 兼容保留：实例选项已通过 lc.options 透传，不再维护全局默认配置，
+ * 避免"先到先得"导致后创建实例的全局默认被静默忽略的 footgun。
  */
-export function configureErrors(options) {
-  if (!defaultConfigured) {
-    defaultOptions = options || {};
-    defaultConfigured = true;
-  }
-}
+export function configureErrors() {}
 
 function queueFor(lc) {
   if (!lc || typeof lc !== 'object') return reportQueue;
@@ -62,7 +55,7 @@ export function clearReportQueue(lc) {
 
 export function handleError(err, ctx) {
   ctx = ctx || {};
-  const options = ctx.lc?.options ?? ctx.options ?? defaultOptions;
+  const options = ctx.lc?.options ?? ctx.options ?? {};
   const payload = {
     type: ctx.type,
     hookId: ctx.hookId,
@@ -84,7 +77,8 @@ export function handleError(err, ctx) {
       console.warn('[lifecycle-kit] hook error (no onError configured):', payload.type || 'unknown', err);
     }
   }
-  if (ctx.fatal) throw err;
+  // fatal 仅标记严重级别（payload.fatal / onError 可据此升级处理），
+  // 不在此处 throw 中断调度遍历，以保证后续 hook 与清理链收敛，与 Scope.dispose 容错语义一致。
 }
 
 export function setupErrorHandlers(options, registry) {

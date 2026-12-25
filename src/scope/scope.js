@@ -182,6 +182,18 @@ export function createScope(lc, parent = null) {
       return child;
     },
 
+    /** 从父 scope 的 children 列表移除自身，避免已释放的子 scope 被父级长期强引用。 */
+    detach() {
+      if (parent && typeof parent.removeChild === 'function') {
+        parent.removeChild(scope);
+      }
+    },
+
+    removeChild(child) {
+      const index = children.indexOf(child);
+      if (index >= 0) children.splice(index, 1);
+    },
+
     /**
      * 释放作用域资源。即使某个子作用域或清理项抛错也会继续清理其余资源，
      * 但会把所有清理错误汇总返回（空数组表示全部成功），避免异常被静默掩盖；

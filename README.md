@@ -1,8 +1,8 @@
-# lifecycle-kit 使用文档
+# VinaWeb Lifecycle Kit
 
-仓库名 `vinaweb-life-cycle-kit`，npm 包名 `lifecycle-kit`。这是一个零运行时依赖的浏览器生命周期调度库，用统一的 hook 模型处理页面生命周期、元素生命周期和原生能力桥接，并提供调度顺序、错误隔离、耗时统计和副作用清理。
+这是一个零运行时依赖的浏览器生命周期调度库，用统一的 hook 模型处理页面生命周期、元素生命周期和原生能力桥接，并提供调度顺序、错误隔离、耗时统计和副作用清理。
 
-[English](README.en.md)
+[English](README.en.md) · [更改日志](CHANGELOG.md)
 
 ESM 示例使用本地构建产物，先执行 `npm run build`。包发布到 npm 后，可将导入路径改为 `lifecycle-kit`。
 
@@ -118,6 +118,10 @@ LC.on('visibilityChange', ({ hidden }) => {
 
 ESM 入口导出 `createLifecycle`、`VERSION`、`installGlobal`、`autoInstall` 和默认单例。
 
+### 3.4 交互演示页
+
+仓库附带 [lifecycle-demo.html](lifecycle-demo.html)，直接用浏览器打开即可（依赖 `./auto.js`）。页面提供各生命周期 hook 的触发按钮，以及三种执行模式对比、`priority` + 父子深度排序、`once`、错误隔离、async 超时、`onCleanup` 逆序清理、事件桥接等演示，并实时显示调用顺序、耗时统计与元素状态时间线。
+
 ## 4. 配置项
 
 `createLifecycle(options)` 支持以下选项：
@@ -130,14 +134,16 @@ ESM 入口导出 `createLifecycle`、`VERSION`、`installGlobal`、`autoInstall`
 | `hookTimeout` | `number` | `3000` | 异步 hook 超时时间，单位毫秒 |
 | `domEvents` | `boolean` | `true` | 是否派发 `lc:*` CustomEvent |
 | `eventPrefix` | `string` | `'lc:'` | CustomEvent 名称前缀 |
-| `trustedTypes` | `'auto' \| true \| false \| 'strict'` | `'auto'` | Trusted Types policy 策略 |
+| `trustedTypes` | `'auto' \| boolean \| 'strict' \| 'off'` | `'auto'` | Trusted Types policy 策略 |
 | `trustedTypesPolicyName` | `string` | `'lifecycle-kit'` | policy 名称 |
+| `trustedTypesPolicy` | `string` | `'lifecycle-kit'` | `trustedTypesPolicyName` 的别名，policy 名称 |
 | `clearOnDispose` | `boolean` | `true` | 安全写入的内容是否在 scope 销毁时清除 |
+| `maxErrors` | `number` | `100` | 每个实例错误上报队列的保留上限，超出丢弃最旧 |
 | `onError` | `(err, payload) => void` | — | 错误回调 |
 | `onMetric` | `(metric) => void` | — | 耗时统计回调 |
-| `logger` | `(event) => void` | — | 日志回调，参数为 `{ level, message, ...meta }` |
+| `logger` | `((event: LogEvent) => void) \| { warn: (...args) => void }` | — | 日志回调，参数为 `{ level, message, ...meta }`，也接受带 `warn` 方法的对象 |
 
-`onError` 的 payload 为 `{ type, hookId, element, meta, fatal, error }`。`onMetric` 的 payload 为 `{ type, hookId, cost, start, end, status }`，其中 `status` 取 `complete`、`error` 或 `timeout`。
+`onError` 的 payload 为 `{ type, hookId, element, meta, fatal, error }`。`onMetric` 的 payload 为 `{ type, hookId, cost, start, end, status }`，其中 `status` 取 `complete`、`error` 或 `timeout`。每个实例的错误队列相互隔离且有界，未配置 `onError` 时至少通过 `console.warn` 告警。
 
 ## 5. 核心概念
 
@@ -145,7 +151,7 @@ ESM 入口导出 `createLifecycle`、`VERSION`、`installGlobal`、`autoInstall`
 
 | 模式 | 行为 |
 |---|---|
-| `sync` | 在当前调用栈执行。注册 async 函数会警告并跳过 |
+| `sync` | 在当前调用栈执行。若返回 Promise，同步部分立即执行，待 Promise settle 后才收敛 `signal`、清理与桥接事件；返回值仅包含同步结果 |
 | `deferred` | 同步部分立即执行，返回 Promise 的部分进入微任务 |
 | `async` | 串行执行，返回 Promise |
 
@@ -213,7 +219,7 @@ lc.on('mount', parentHook, { ownerId: 'card', priority: 100 });
 lc.on('mount', childHook, { parentId: 'card', priority: 100 });
 ```
 
-相同 `ownerId` 的多个 hook 都会被保留，深度按其中最大的计算。`once` 标记保存在 `WeakMap` 中，不写入元素属性。注册序号在 `reset()` 后保持递增。
+相同 `ownerId` 的多个 hook 都会被保留，深度按其中最大的计算。深度计算采用显式栈的迭代 DFS（三色标记），长链不会造成递归栈溢出，遇到环会自动跳过。`once` 标记保存在实例级 `WeakMap` 中，不写入元素属性，也不跨实例串号；注册序号在 `reset()` 后保持递增。
 
 自定义 hook 类型：
 
@@ -347,17 +353,20 @@ scope.dispose();
 |---|---|
 | `signal` | AbortSignal |
 | `disposed` | 是否已销毁 |
+| `parent` | 父 scope，根 scope 为 `null` |
 | `onCleanup(fn)` | 注册清理函数，返回取消注册函数 |
 | `setTimeout(fn, ms)` | 托管定时器 |
 | `setInterval(fn, ms)` | 托管循环定时器 |
 | `addEventListener(target, type, fn, options?)` | 通过 AbortSignal 托管监听 |
 | `fetch(url, options?)` | 托管请求 |
 | `requestIdleCallback(fn, options?)` | 托管空闲回调 |
-| `postTask(fn, priority)` | 托管任务调度 |
+| `postTask(fn, priority)` | 托管任务调度，回退实现尊重 `signal` 并以 `AbortError` 拒绝取消的任务 |
 | `createChild()` | 创建子 scope |
-| `dispose()` | 销毁当前 scope |
+| `detach()` | 从父 scope 注销，之后不再随父 scope 一起销毁 |
+| `removeChild(child)` | 从当前 scope 移除指定子 scope |
+| `dispose()` | 销毁当前 scope，返回清理过程中收集的错误数组 `unknown[]`；空数组表示全部成功 |
 
-清理顺序为子 scope、AbortSignal、逆序 cleanup。单个 cleanup 抛错不影响后续 cleanup。
+清理顺序为子 scope、AbortSignal、逆序 cleanup。单个 cleanup 抛错不影响后续 cleanup：错误会被收集、通过 `onError` 上报，并在 `dispose()` 返回值中按序返回。`postTask` 的回退实现统一使用宏任务语义（`background` 优先空闲回调），避免微任务与原生 task 级调度顺序不一致。
 
 Scope 销毁后再调用 `onCleanup(fn)`，fn 会立即执行；此后的 `setTimeout`、`addEventListener` 等注册不会触发回调。在已销毁的 scope 上注册副作用无效，应先创建新的子 scope。
 
@@ -398,7 +407,7 @@ lc.on('update', ({ el, prevProps, nextProps }) => {});
 lc.on('unmount', ({ el }) => {});
 ```
 
-适配器示例：[React](examples/react-adapter.js)、[Vue](examples/vue-adapter.js)、[Svelte](examples/svelte-adapter.js)。示例由 `npm test` 中的冒烟测试覆盖，CI 会同时执行构建和测试。
+适配器示例：[React](examples/react-adapter.js)、[Vue](examples/vue-adapter.js)、[Svelte](examples/svelte-adapter.js)。示例由 `npm test` 中的冒烟测试覆盖；仓库不含 CI 工作流，上传代码不会触发 GitHub Actions，构建与测试在本地执行。
 
 ## 10. 声明式绑定
 
@@ -445,13 +454,13 @@ window.user = {
 </dialog>
 ```
 
-`lc.namespace(name, hooks)` 批量注册全局命名空间：
+`lc.namespace(name, hooks)` 批量注册全局命名空间（名称须为合法标识符，且不得覆盖已存在的全局属性）：
 
 ```js
 lc.namespace('user', { initCard, openMenu, closeMenu });
 ```
 
-动态插入的声明式元素由 MutationObserver 扫描并绑定，绑定发生在浏览器执行观察器回调之后。
+点路径解析仅读取目标对象的自有属性，拒绝 `constructor`、`__proto__` 等原型链成员，避免原型污染。动态插入的声明式元素由 MutationObserver 扫描并绑定，绑定发生在浏览器执行观察器回调之后。
 
 ## 11. 原生能力
 
@@ -579,15 +588,17 @@ lc.safeHTML(scope, container, '<p>content</p>');
 lc.safeSetAttribute(scope, container, 'aria-describedby', 'desc');
 ```
 
-默认的 `trustedTypes: 'auto'` 不强制启用 Trusted Types：没有 `window.trustedTypes` 时直接写入字符串；检测到该 API 时才按需创建 policy。未配置 Trusted Types CSP 的页面使用默认配置不会报错。
+`safeHTML` 始终先用 DOMParser + 标签/属性白名单净化 HTML，再经 Trusted Types policy 转换：非白名单标签会被解包并保留安全子节点，危险协议 URL（如 `javascript:`、`data:text/html`）会被置空或拒绝，不使用正则解析 HTML。无 `DOMParser` 的纯 SSR 环境退化为纯文本转义，绝不返回可执行标记。policy 按实例缓存在 `WeakMap` 中，不污染全局。
+
+默认的 `trustedTypes: 'auto'` 不强制启用 Trusted Types：没有 `window.trustedTypes` 时仍执行白名单净化，未配置 Trusted Types CSP 的页面使用默认配置不会报错，但建议配合 CSP 以获得浏览器级防护。
 
 | 配置 | 行为 |
 |---|---|
-| `trustedTypes: 'auto'` | 默认值，仅当 `window.trustedTypes` 存在时创建 policy |
-| `trustedTypes: true` | 尝试创建 policy，不可用时退回字符串写入 |
+| `trustedTypes: 'auto'` | 默认值，仅当 `window.trustedTypes` 存在时创建 policy；否则仍执行白名单净化 |
+| `trustedTypes: true` | 尝试创建 policy，不可用时退回白名单净化并记录告警 |
 | `trustedTypes: 'strict'` | 必须创建 policy，不可用时抛错 |
-| `trustedTypes: false` | 不创建 policy，直接写入字符串 |
-| `trustedTypesPolicyName` | policy 名称，默认 `lifecycle-kit` |
+| `trustedTypes: false` / `'off'` | 不创建 policy，仅执行白名单净化 |
+| `trustedTypesPolicyName` / `trustedTypesPolicy` | policy 名称，默认 `lifecycle-kit` |
 
 scope 销毁时，`safeHTML` 写入的内容被清空，`safeSetAttribute` 设置的属性被移除。写入根 scope 且不希望被清除时关闭该行为：
 
@@ -650,10 +661,10 @@ const lc = createLifecycle({
 
 执行规则：
 
-- 单个 hook 抛错不中断同类型后续 hook。
-- `fatal: true` 的 hook 抛错会继续向外抛出。
+- 单个 hook 抛错不中断同类型后续 hook，错误按实例排队上报（`onError`），队列上限由 `maxErrors` 控制，超出时丢弃最旧。
+- `fatal: true` 的 hook 抛错不中断调度遍历，但会在 `payload.fatal` 与 `onError` 中标记严重级别，调用方可据此升级处理。
 - async hook 超过 `hookTimeout` 按错误处理，指标中记为 `status: 'timeout'`。
-- sync hook 返回 Promise 会警告并忽略结果，Promise 的错误仍会上报。
+- sync hook 可返回 Promise：同步部分立即执行，待 Promise settle 后才收敛 `signal`、清理与桥接事件；拒绝时上报错误并反映在指标中。
 - 单个 cleanup 抛错不影响后续 cleanup。
 
 每个 hook 上下文注入 `ctx.signal`，结束时自动 abort：
@@ -710,7 +721,7 @@ lc.boot(document.querySelector('#app'));
 
 `boot` 幂等，重复调用不会重复绑定。
 
-`lc.reset()` 执行：销毁根 scope 与元素 scope、清理元素状态、清空 hook 与错误上报队列、清空声明式绑定缓存；`autoBoot` 开启时重新 boot。
+`lc.reset()` 默认保留已注册的 hook，仅重建运行时状态：销毁根 scope 与元素 scope、清理元素状态、清空错误上报队列、清空自定义 hook 类型与 `once` 标记实例表、清空声明式绑定缓存；`autoBoot` 开启时重新 boot。需要同时清空 hook 时使用 `lc.reset({ clearHooks: true })`。
 
 `reset()` 是重建实例语义：会触发元素 scope 的 unmount 清理，但不触发 `pageUnload`，该 hook 只由浏览器的 `pagehide` 事件产生。
 
@@ -771,10 +782,10 @@ lc.on('visibilityChange', ({ hidden }) => {
 | `<dialog>` | 37 / 98 / 15.4 | dialog hook 不触发 |
 | `command` 属性 | 135 / 128 / 19 | `command` hook 不触发 |
 | View Transitions | 111 / — / 18 | 按顺序执行更新逻辑，无过渡 |
-| `scheduler.postTask` | 55 / — / 16.4 | 降级到 queueMicrotask / setTimeout |
+| `scheduler.postTask` | 55 / — / 16.4 | 降级到宏任务（`background` 优先空闲回调），尊重 `signal`，取消时以 `AbortError` 拒绝 |
 | `requestIdleCallback` | 47 / 55 / 16.4 | 降级到 setTimeout |
 | content-visibility | 85 / 125 / 18 | 原生事件优先（Chrome 115+）；旧版回退 IntersectionObserver，需内联 style 或 `.content-vis` |
-| Trusted Types | 83 / — / 17 | `auto` 直接写字符串，`strict` 抛错 |
+| Trusted Types | 83 / — / 17 | `auto` 仍执行白名单净化，需配合 CSP；`strict` 抛错 |
 | ResizeObserver | 64 / 69 / 13.1 | `resized` 不触发 |
 | IntersectionObserver | 51 / 55 / 12.1 | `intersected` 不触发 |
 | `matchMedia` | 9 / 6 / 5.1 | `mediaChanged` 不触发 |
@@ -792,15 +803,17 @@ lc.on('visibilityChange', ({ hidden }) => {
 ├── CONTRIBUTING.md
 ├── SECURITY.md
 ├── rollup.config.js
+├── tsconfig.types.json
 ├── auto.js                      # 构建产物
+├── lifecycle-demo.html          # 平面线条简约风格调度演示页
 ├── README.md
-├── README.en.mc
+├── README.en.md
 ├── types/
-│   └── index.d.ts
+│   ├── index.d.ts
+│   └── contract.ts              # 类型契约测试
 ├── .gitignore
 ├── .npmignore
 ├── .github/
-│   ├── workflows/ci.yml
 │   ├── ISSUE_TEMPLATE/
 │   │   ├── bug_report.md
 │   │   └── feature_request.md
@@ -815,18 +828,23 @@ lc.on('visibilityChange', ({ hidden }) => {
 │   ├── lifecycle.js
 │   ├── api/                     # global / declarative / events / boot
 │   ├── core/                    # scheduler / hook-registry / hook-kind /
-│   │                            # order / once / errors / metrics / symbols / logger
+│   │                            # order / once / errors / metrics / symbols /
+│   │                            # logger / internals
 │   ├── scope/                   # scope / timers / listeners / requests
 │   ├── runtime/                 # element-state / async-hook / ssr / contract
 │   ├── dom/                     # ready / resources / visibility / unload /
 │   │                            # element / upgrade
-│   └── native/                  # 原生能力桥接模块
+│   └── native/                  # 原生能力桥接模块（含 trusted-types / posttask）
 ├── dist/                        # 构建产物：esm / cjs / iife
 └── test/
     ├── core.test.js
     ├── examples.test.js
     ├── scope.test.js
-    └── native.test.js
+    ├── native.test.js
+    ├── hardening.test.js
+    ├── hardening2.test.js
+    ├── contract.test.js
+    └── architecture.test.js
 ```
 
-变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+仓库不含 CI 工作流，上传代码不会触发 GitHub Actions。变更记录见 [CHANGELOG.md](CHANGELOG.md)。

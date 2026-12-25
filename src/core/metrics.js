@@ -1,20 +1,12 @@
 // 职责：hook 耗时打点
 
-let defaultOptions = {};
-let defaultConfigured = false;
-
 /**
- * 配置兜底打点选项；仅首次生效，避免后创建的实例覆盖前一个实例的默认配置。
- * 各实例通过自身的 options 隔离，互不干扰。
+ * 兼容保留：实例选项已通过 lc.options 透传，不再维护全局默认配置，
+ * 避免"先到先得"导致后创建实例的全局默认被静默忽略的 footgun。
  * @param {object} options 生命周期 options
  * @returns {void}
  */
-export function configureMetrics(options) {
-  if (!defaultConfigured) {
-    defaultOptions = options || {};
-    defaultConfigured = true;
-  }
-}
+export function configureMetrics(options) {}
 
 /**
  * 上报一次 hook 执行耗时。
@@ -22,7 +14,7 @@ export function configureMetrics(options) {
  * @returns {void}
  */
 export function emitMetric(metric) {
-  const options = metric.lc?.options ?? metric.options ?? defaultOptions;
+  const options = metric.lc?.options ?? metric.options ?? {};
   const { lc, options: _options, ...payload } = metric;
   if (typeof options.onMetric === 'function') {
     try {

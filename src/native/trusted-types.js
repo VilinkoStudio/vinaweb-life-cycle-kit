@@ -1,12 +1,44 @@
-// 职责：Trusted Types 封装（实际净化与校验，而非直接放行原始字符串）
+// 职责：Trusted Types 封装与 HTML 白名单净化
 
-const policies = new Map();
+/**
+ * policy 按 lifecycle 实例隔离，避免多实例同名 policy 共享闭包导致选项解耦。
+ * WeakMap 以 lc 为键，实例被回收时其 policy 缓存一并回收。
+ */
+const policiesByLc = new WeakMap();
+/** 无实例上下文（直接调用 getTrustedTypesPolicy）时的兼容缓存。 */
+const fallbackPolicies = new Map();
 
-/** 可能携带可执行内容的标签，需整体移除。 */
-const DANGEROUS_TAGS = [
-  'script', 'style', 'iframe', 'object', 'embed', 'link',
-  'meta', 'base', 'form', 'svg', 'math', 'template',
-];
+function policyCacheFor(lc) {
+  if (lc && (typeof lc === 'object' || typeof lc === 'function')) {
+    let cache = policiesByLc.get(lc);
+    if (!cache) {
+      cache = new Map();
+      policiesByLc.set(lc, cache);
+    }
+    return cache;
+  }
+  return fallbackPolicies;
+}
+
+/** 整段移除（含子节点）的危险标签。 */
+const DROP_TAGS = new Set([
+  'script', 'style', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'form', 'noscript',
+]);
+
+/** 允许保留的标签白名单（不在白名单的标签解包，仅保留安全子节点与文本）。 */
+const ALLOWED_TAGS = new Set([
+  'a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'code', 'col', 'colgroup', 'dd', 'del',
+  'details', 'div', 'dl', 'dt', 'em', 'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5',
+  'h6', 'hr', 'i', 'img', 'ins', 'li', 'mark', 'ol', 'p', 'pre', 'q', 's', 'section', 'small',
+  'span', 'strong', 'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead',
+  'time', 'tr', 'u', 'ul', 'wbr',
+]);
+
+/** 允许保留的属性白名单。 */
+const ALLOWED_ATTRS = new Set([
+  'href', 'src', 'alt', 'title', 'class', 'id', 'style', 'target', 'rel', 'colspan', 'rowspan',
+  'datetime', 'dir', 'lang', 'role', 'width', 'height', 'loading', 'aria-label', 'aria-hidden',
+]);
 
 /** 可能触发脚本执行的 URL 属性值协议。 */
 const DANGEROUS_SCHEME = /^\s*(?:javascript|vbscript|data\s*:\s*(?:text\/html|image\/svg\+xml))/i;
@@ -27,24 +59,82 @@ function isExecutableAttribute(name) {
   return /^on[a-z]/.test(lower) || lower === 'srcdoc';
 }
 
-/** 对 HTML 字符串做基础净化，移除脚本标签、事件处理器与危险协议。 */
-export function sanitizeHTML(raw) {
-  let s = String(raw);
-  for (const tag of DANGEROUS_TAGS) {
-    s = s.replace(
-      new RegExp(`<\\s*${tag}\\b[^>]*>[\\s\\S]*?<\\s*\\/\\s*${tag}\\s*>`, 'gi'),
-      '',
-    );
-    s = s.replace(new RegExp(`<\\s*${tag}\\b[^>]*\\/?>`, 'gi'), '');
+/** 校验 URL 是否安全：剔除控制字符与空白后再判定协议，防止 java\nscript: 绕过。 */
+function isSafeURL(value) {
+  const s = String(value).replace(/[\u0000-\u001F\u007F\s]+/g, '').toLowerCase();
+  if (!s || s.startsWith('#') || s.startsWith('/') || s.startsWith('./') || s.startsWith('../')) {
+    return true;
   }
-  // 移除 on* 事件处理器属性
-  s = s.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  // 清除 URL 属性中的危险协议
-  s = s.replace(
-    /(\s(?:[a-z-]+:)?(?:href|src|action|formaction|poster|background)\s*=\s*["']?)\s*(?:javascript|vbscript|data\s*:\s*(?:text\/html|image\/svg\+xml))[^"'\s>>]*/gi,
-    '$1',
-  );
-  return s;
+  // 不含冒号的相对路径（如 "x"、"img/a.png"）安全
+  if (!s.includes(':')) return true;
+  return /^(?:https?|mailto|tel|ftp):/.test(s) ||
+    /^data:image\/(?:png|jpeg|gif|webp);base64,/.test(s);
+}
+
+function escapeText(raw) {
+  return String(raw)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getDOMParser() {
+  return globalThis.DOMParser ?? globalThis.window?.DOMParser ?? null;
+}
+
+/**
+ * 基于 DOMParser + 标签/属性白名单净化 HTML。
+ * 不使用正则解析 HTML，避免 <scr<script>ipt>、畸形标签、属性编码等绕过。
+ * 无 DOMParser 环境（纯 SSR）时退化为纯文本转义，绝不返回可执行标记。
+ * @param {string} raw 原始 HTML
+ * @returns {string} 净化后的 HTML
+ */
+export function sanitizeHTML(raw) {
+  const s = String(raw ?? '');
+  const Parser = getDOMParser();
+  if (!Parser) return escapeText(s);
+
+  const doc = new Parser().parseFromString(s, 'text/html');
+  const out = doc.createElement('div');
+
+  function cleanChildren(source, target) {
+    for (const child of Array.from(source.childNodes)) {
+      if (child.nodeType === 3) {
+        target.appendChild(doc.createTextNode(child.nodeValue));
+      } else if (child.nodeType === 1) {
+        const tag = child.tagName.toLowerCase();
+        if (DROP_TAGS.has(tag)) continue;
+        if (!ALLOWED_TAGS.has(tag)) {
+          // 非危险但不在白名单的标签：解包保留安全子节点（template 走 content）
+          cleanChildren(child.content ?? child, target);
+          continue;
+        }
+        const el = doc.createElement(tag);
+        for (const attr of Array.from(child.attributes)) {
+          const name = attr.name.toLowerCase();
+          if (!ALLOWED_ATTRS.has(name) || isExecutableAttribute(name)) continue;
+          const value = attr.value;
+          if (isURIAttribute(name)) {
+            // 危险协议属性置空，保留结构（兼容 <a href="javascript:..."> -> <a href="">）
+            el.setAttribute(name, isSafeURL(value) ? value : '');
+            continue;
+          }
+          if (name === 'style' && /expression\s*\(|javascript\s*:|url\s*\(\s*['"]?\s*javascript:/i.test(value)) {
+            continue;
+          }
+          el.setAttribute(name, value);
+        }
+        cleanChildren(child, el);
+        target.appendChild(el);
+      }
+      // 注释、处理指令等节点一律丢弃
+    }
+  }
+
+  cleanChildren(doc.body, out);
+  return out.innerHTML;
 }
 
 /** 校验脚本/资源 URL 协议，拒绝可执行伪协议。 */
@@ -72,24 +162,30 @@ function validateAttribute(name, value) {
 
 function normalizeOptions(options = {}) {
   if (typeof options === 'string') {
-    return { mode: 'auto', name: options, clearOnDispose: true };
+    return { mode: 'auto', name: options, clearOnDispose: true, lc: null };
   }
   return {
     mode: options.trustedTypes ?? 'auto',
     name: options.trustedTypesPolicyName ?? options.trustedTypesPolicy ?? 'lifecycle-kit',
     logger: options.logger,
     clearOnDispose: options.clearOnDispose !== false,
+    lc: options.lc ?? options._lc ?? null,
   };
 }
 
 function resolveOptions(scope, options) {
-  if (options) return normalizeOptions(options);
-  if (scope?._lc?.options) return normalizeOptions(scope._lc.options);
-  return normalizeOptions({});
+  const resolved = options
+    ? normalizeOptions(options)
+    : scope?._lc?.options
+      ? normalizeOptions(scope._lc.options)
+      : normalizeOptions({});
+  if (!resolved.lc) resolved.lc = scope?._lc ?? null;
+  return resolved;
 }
 
-function getPolicy(options) {
-  const { mode, name, logger } = normalizeOptions(options);
+function getPolicy(options, explicitLc) {
+  const { mode, name, logger, lc } = normalizeOptions(options);
+  const cache = policyCacheFor(explicitLc ?? lc);
   if (mode === false || mode === 'off' || mode === 'false') return null;
   if (typeof window === 'undefined' || !window.trustedTypes) {
     if (mode === 'strict') throw new Error('Trusted Types 不可用（strict 模式）');
@@ -99,17 +195,17 @@ function getPolicy(options) {
     if (mode === 'strict') throw new Error('Trusted Types createPolicy 不可用（strict 模式）');
     return null;
   }
-  const cached = policies.get(name);
+  const cached = cache.get(name);
   if (cached !== undefined) return cached;
   try {
     const policy = window.trustedTypes.createPolicy(name, {
       createHTML: (s) => sanitizeHTML(s),
       createScriptURL: (s) => sanitizeScriptURL(s),
     });
-    policies.set(name, policy);
+    cache.set(name, policy);
     return policy;
   } catch (err) {
-    policies.set(name, null);
+    cache.set(name, null);
     if (mode === 'strict') {
       throw new Error(`Trusted Types policy "${name}" 创建失败（strict 模式）`, {
         cause: err,
@@ -135,7 +231,8 @@ export function getTrustedTypesPolicy(options) {
 }
 
 /**
- * 安全写入 HTML：先净化，再经 Trusted Types policy 转换。
+ * 安全写入 HTML：先按白名单净化，再经 Trusted Types policy 转换。
+ * 无原生 Trusted Types 时仍执行白名单净化（非纯正则），需配合 CSP 使用。
  * @param {object} scope Scope
  * @param {Element} el 元素
  * @param {string} html HTML 字符串
@@ -145,13 +242,13 @@ export function getTrustedTypesPolicy(options) {
 export function safeHTML(scope, el, html, options) {
   if (!el) return;
   const resolved = resolveOptions(scope, options);
-  const policy = getPolicy(resolved);
+  const policy = getPolicy(resolved, resolved.lc);
   const clean = sanitizeHTML(html);
   const content = policy ? policy.createHTML(clean) : clean;
   el.innerHTML = content;
   if (resolved.clearOnDispose && scope && typeof scope.onCleanup === 'function') {
     scope.onCleanup(() => {
-      const current = getPolicy(resolved);
+      const current = getPolicy(resolved, resolved.lc);
       el.innerHTML = current ? current.createHTML('') : '';
     });
   }

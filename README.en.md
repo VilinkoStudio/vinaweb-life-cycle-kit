@@ -1,8 +1,8 @@
-# lifecycle-kit Documentation
+# VinaWeb Lifecycle Kit
 
-Repository: `vinaweb-life-cycle-kit`. npm package: `lifecycle-kit`. This is a zero-runtime-dependency browser lifecycle scheduler. A single hook model covers page lifecycle, element lifecycle, and native capability bridges, with defined scheduling order, error isolation, metrics, and effect cleanup.
+ This is a zero-runtime-dependency browser lifecycle scheduler. A single hook model covers page lifecycle, element lifecycle, and native capability bridges, with defined scheduling order, error isolation, metrics, and effect cleanup.
 
-[中文](README.md)
+[中文](README.md) · [CHANGELOG](CHANGELOG.md)
 
 ESM examples use local build output. Run `npm run build` first. Once the package is published, replace import paths with `lifecycle-kit`.
 
@@ -118,6 +118,10 @@ LC.on('visibilityChange', ({ hidden }) => {
 
 The ESM entry exports `createLifecycle`, `VERSION`, `installGlobal`, `autoInstall`, and the default singleton.
 
+### 3.4 Interactive demo page
+
+The repo includes [lifecycle-demo.html](lifecycle-demo.html), a flat line-art minimal-style page you can open directly in a browser (it loads `./auto.js`). It provides buttons to trigger each lifecycle hook, plus demos of the three execution modes, `priority` + parent-child depth ordering, `once`, error isolation, async timeouts, reverse `onCleanup` order, and the event bridge, with a live timeline of call order, metrics, and element state.
+
 ## 4. Options
 
 `createLifecycle(options)` accepts:
@@ -130,14 +134,16 @@ The ESM entry exports `createLifecycle`, `VERSION`, `installGlobal`, `autoInstal
 | `hookTimeout` | `number` | `3000` | Async hook timeout in milliseconds |
 | `domEvents` | `boolean` | `true` | Dispatch `lc:*` CustomEvents |
 | `eventPrefix` | `string` | `'lc:'` | CustomEvent name prefix |
-| `trustedTypes` | `'auto' \| true \| false \| 'strict'` | `'auto'` | Trusted Types policy strategy |
+| `trustedTypes` | `'auto' \| boolean \| 'strict' \| 'off'` | `'auto'` | Trusted Types policy strategy |
 | `trustedTypesPolicyName` | `string` | `'lifecycle-kit'` | Policy name |
+| `trustedTypesPolicy` | `string` | `'lifecycle-kit'` | Alias of `trustedTypesPolicyName` |
 | `clearOnDispose` | `boolean` | `true` | Clear safe writes when the scope is disposed |
+| `maxErrors` | `number` | `100` | Per-instance error queue limit; the oldest entry is dropped when exceeded |
 | `onError` | `(err, payload) => void` | — | Error callback |
 | `onMetric` | `(metric) => void` | — | Metrics callback |
-| `logger` | `(event) => void` | — | Log callback receiving `{ level, message, ...meta }` |
+| `logger` | `((event: LogEvent) => void) \| { warn: (...args) => void }` | — | Log callback receiving `{ level, message, ...meta }`, or an object exposing `warn` |
 
-`onError` receives `{ type, hookId, element, meta, fatal, error }`. `onMetric` receives `{ type, hookId, cost, start, end, status }`, where `status` is `complete`, `error`, or `timeout`.
+`onError` receives `{ type, hookId, element, meta, fatal, error }`. `onMetric` receives `{ type, hookId, cost, start, end, status }`, where `status` is `complete`, `error`, or `timeout`. Each instance has an isolated, bounded error queue; without `onError`, errors are at least reported via `console.warn`.
 
 ## 5. Core concepts
 
@@ -145,7 +151,7 @@ The ESM entry exports `createLifecycle`, `VERSION`, `installGlobal`, `autoInstal
 
 | Mode | Behavior |
 |---|---|
-| `sync` | Runs on the current call stack. An async function is warned about and skipped |
+| `sync` | Runs on the current call stack. If it returns a Promise, the synchronous part runs immediately while the signal, cleanup, and bridge events settle only after the Promise settles; the return value contains only synchronous results |
 | `deferred` | Runs the synchronous part immediately; Promise results continue in a microtask |
 | `async` | Runs serially and returns a Promise |
 
@@ -213,7 +219,7 @@ lc.on('mount', parentHook, { ownerId: 'card', priority: 100 });
 lc.on('mount', childHook, { parentId: 'card', priority: 100 });
 ```
 
-Several hooks may share an `ownerId`; all are retained and the greatest depth is used. `once` markers live in a `WeakMap` and are never written to elements. Registration sequence numbers keep increasing after `reset()`.
+Several hooks may share an `ownerId`; all are retained and the greatest depth is used. Depth computation uses an iterative DFS with an explicit stack (three-color marking), so long chains cannot overflow the call stack and cycles are skipped automatically. `once` markers live in a per-instance `WeakMap`, are never written to elements, and never leak across instances; registration sequence numbers keep increasing after `reset()`.
 
 Custom hook types:
 
@@ -347,17 +353,20 @@ scope.dispose();
 |---|---|
 | `signal` | AbortSignal |
 | `disposed` | Whether the scope is disposed |
+| `parent` | Parent scope, `null` for the root scope |
 | `onCleanup(fn)` | Register a cleanup function; returns an unregister function |
 | `setTimeout(fn, ms)` | Managed timer |
 | `setInterval(fn, ms)` | Managed interval |
 | `addEventListener(target, type, fn, options?)` | Managed listener using AbortSignal |
 | `fetch(url, options?)` | Managed request |
 | `requestIdleCallback(fn, options?)` | Managed idle callback |
-| `postTask(fn, priority)` | Managed task |
+| `postTask(fn, priority)` | Managed task; the fallback respects `signal` and rejects cancelled tasks with `AbortError` |
 | `createChild()` | Create a child scope |
-| `dispose()` | Dispose the scope |
+| `detach()` | Unregister from the parent scope so it is no longer disposed with the parent |
+| `removeChild(child)` | Remove a child scope |
+| `dispose()` | Dispose the scope and return an `unknown[]` of cleanup errors; an empty array means all succeeded |
 
-Cleanup order is child scopes, AbortSignal, then cleanup functions in reverse. One failing cleanup does not affect the others.
+Cleanup order is child scopes, AbortSignal, then cleanup functions in reverse. One failing cleanup does not affect the others: errors are collected, reported via `onError`, and returned in order by `dispose()`. The `postTask` fallback uses consistent macrotask semantics (idle callback first for `background`), avoiding ordering mismatches with native task-level scheduling.
 
 After disposal, calling `onCleanup(fn)` runs `fn` immediately. Later `setTimeout` or `addEventListener` registrations never invoke their callbacks. Registering effects on a disposed scope has no effect; create a new child scope instead.
 
@@ -398,7 +407,7 @@ lc.on('update', ({ el, prevProps, nextProps }) => {});
 lc.on('unmount', ({ el }) => {});
 ```
 
-Adapter examples: [React](examples/react-adapter.js), [Vue](examples/vue-adapter.js), [Svelte](examples/svelte-adapter.js). Smoke tests in `npm test` cover them; CI runs the build and tests together.
+Adapter examples: [React](examples/react-adapter.js), [Vue](examples/vue-adapter.js), [Svelte](examples/svelte-adapter.js). Smoke tests in `npm test` cover them; the repo ships no CI workflow, so uploading code triggers no GitHub Actions, and builds/tests run locally.
 
 ## 10. Declarative bindings
 
@@ -445,13 +454,13 @@ window.user = {
 </dialog>
 ```
 
-`lc.namespace(name, hooks)` registers a global namespace in one call:
+`lc.namespace(name, hooks)` registers a global namespace in one call (the name must be a valid identifier and must not overwrite an existing global property):
 
 ```js
 lc.namespace('user', { initCard, openMenu, closeMenu });
 ```
 
-A MutationObserver scans and binds declaratively marked nodes inserted later. Binding happens after the browser runs the observer callback.
+Dotted path resolution reads own properties only, rejecting prototype-chain members such as `constructor` and `__proto__` to prevent prototype pollution. A MutationObserver scans and binds declaratively marked nodes inserted later. Binding happens after the browser runs the observer callback.
 
 ## 11. Native capabilities
 
@@ -579,15 +588,17 @@ lc.safeHTML(scope, container, '<p>content</p>');
 lc.safeSetAttribute(scope, container, 'aria-describedby', 'desc');
 ```
 
-With the default `trustedTypes: 'auto'`, Trusted Types are not forced. Without `window.trustedTypes` the string is written directly; when the API exists, a policy is created on demand. Pages without a Trusted Types CSP therefore work with the default setting.
+`safeHTML` always sanitizes HTML through DOMParser with a tag/attribute allowlist before passing it through a Trusted Types policy: disallowed tags are unwrapped while keeping safe children, and dangerous URL schemes (such as `javascript:` and `data:text/html`) are stripped or rejected. HTML is never parsed with regular expressions. In a pure SSR environment without `DOMParser`, it falls back to plain-text escaping and never returns executable markup. Policies are cached per instance in a `WeakMap`, avoiding global pollution.
+
+With the default `trustedTypes: 'auto'`, Trusted Types are not forced. Without `window.trustedTypes` the HTML is still sanitized; pages without a Trusted Types CSP therefore work with the default setting, though pairing it with a CSP is recommended for browser-level protection.
 
 | Setting | Behavior |
 |---|---|
-| `trustedTypes: 'auto'` | Default; create a policy only when `window.trustedTypes` exists |
-| `trustedTypes: true` | Try to create a policy; fall back to a plain string |
+| `trustedTypes: 'auto'` | Default; create a policy only when `window.trustedTypes` exists; still sanitizes otherwise |
+| `trustedTypes: true` | Try to create a policy; otherwise fall back to sanitization with a warning |
 | `trustedTypes: 'strict'` | Require a policy; throw when it cannot be created |
-| `trustedTypes: false` | Never create a policy; write plain strings |
-| `trustedTypesPolicyName` | Policy name, default `lifecycle-kit` |
+| `trustedTypes: false` / `'off'` | Never create a policy; sanitize only |
+| `trustedTypesPolicyName` / `trustedTypesPolicy` | Policy name, default `lifecycle-kit` |
 
 On scope disposal, safe HTML is cleared and safe attributes are removed. To keep them when writing to the root scope, disable that behavior:
 
@@ -650,10 +661,10 @@ const lc = createLifecycle({
 
 Execution rules:
 
-- One failing hook does not stop later hooks of the same type.
-- Errors from hooks marked `fatal: true` are rethrown.
+- One failing hook does not stop later hooks of the same type; errors are queued per instance and reported via `onError`, bounded by `maxErrors` (oldest dropped when exceeded).
+- Errors from hooks marked `fatal: true` do not stop scheduler traversal, but are flagged as severe via `payload.fatal` and `onError` so callers can escalate.
 - An async hook past `hookTimeout` is treated as an error and recorded as `status: 'timeout'`.
-- A Promise returned from a sync hook is warned about and ignored; its rejection is still reported.
+- A sync hook may return a Promise: the synchronous part runs immediately, and the signal, cleanup, and bridge events settle only after the Promise settles; rejection is reported and reflected in metrics.
 - One failing cleanup does not stop later cleanups.
 
 Each hook context receives `ctx.signal`, which is aborted when the hook ends:
@@ -710,7 +721,7 @@ lc.boot(document.querySelector('#app'));
 
 `boot` is idempotent; repeated calls do not rebind native events.
 
-`lc.reset()` disposes the root and element scopes, clears element state, registered hooks, the error report queue, and the declarative binding cache, then boots again when `autoBoot` is enabled.
+`lc.reset()` keeps registered hooks by default and only rebuilds runtime state: it disposes the root and element scopes, clears element state, the error report queue, custom hook types and the per-instance `once` markers, and the declarative binding cache, then boots again when `autoBoot` is enabled. Pass `lc.reset({ clearHooks: true })` to also clear hooks.
 
 `reset()` rebuilds the instance: it triggers element unmount cleanup but never fires `pageUnload`, which only comes from the browser's `pagehide` event.
 
@@ -771,10 +782,10 @@ Missing capabilities do not throw; the related hooks simply do not fire.
 | `<dialog>` | 37 / 98 / 15.4 | Dialog hooks do not fire |
 | `command` attribute | 135 / 128 / 19 | `command` hook does not fire |
 | View Transitions | 111 / — / 18 | Update sequence runs without a transition |
-| `scheduler.postTask` | 55 / — / 16.4 | Falls back to queueMicrotask / setTimeout |
+| `scheduler.postTask` | 55 / — / 16.4 | Falls back to macrotasks (idle callback first for `background`), respects `signal`, and rejects cancelled tasks with `AbortError` |
 | `requestIdleCallback` | 47 / 55 / 16.4 | Falls back to setTimeout |
 | content-visibility | 85 / 125 / 18 | Native event first (Chrome 115+); legacy fallback uses IntersectionObserver and needs an inline style or `.content-vis` |
-| Trusted Types | 83 / — / 17 | `auto` writes plain strings; `strict` throws |
+| Trusted Types | 83 / — / 17 | `auto` still sanitizes and needs a CSP; `strict` throws |
 | ResizeObserver | 64 / 69 / 13.1 | `resized` does not fire |
 | IntersectionObserver | 51 / 55 / 12.1 | `intersected` does not fire |
 | `matchMedia` | 9 / 6 / 5.1 | `mediaChanged` does not fire |
@@ -792,15 +803,17 @@ Missing capabilities do not throw; the related hooks simply do not fire.
 ├── CONTRIBUTING.md
 ├── SECURITY.md
 ├── rollup.config.js
+├── tsconfig.types.json
 ├── auto.js                      # Build output
+├── lifecycle-demo.html          # Flat line-art minimal-style scheduling demo
 ├── README.md
-├── README.en.mc
+├── README.en.md
 ├── types/
-│   └── index.d.ts
+│   ├── index.d.ts
+│   └── contract.ts              # Type contract test
 ├── .gitignore
 ├── .npmignore
 ├── .github/
-│   ├── workflows/ci.yml
 │   ├── ISSUE_TEMPLATE/
 │   │   ├── bug_report.md
 │   │   └── feature_request.md
@@ -815,18 +828,25 @@ Missing capabilities do not throw; the related hooks simply do not fire.
 │   ├── lifecycle.js
 │   ├── api/                     # global / declarative / events / boot
 │   ├── core/                    # scheduler / hook-registry / hook-kind /
-│   │                            # order / once / errors / metrics / symbols / logger
+│   │                            # order / once / errors / metrics / symbols /
+│   │                            # logger / internals
 │   ├── scope/                   # scope / timers / listeners / requests
 │   ├── runtime/                 # element-state / async-hook / ssr / contract
 │   ├── dom/                     # ready / resources / visibility / unload /
 │   │                            # element / upgrade
-│   └── native/                  # Native capability bridges
+│   └── native/                  # Native capability bridges (trusted-types / posttask)
 ├── dist/                        # Build output: esm / cjs / iife
 └── test/
     ├── core.test.js
     ├── examples.test.js
     ├── scope.test.js
-    └── native.test.js
+    ├── native.test.js
+    ├── hardening.test.js
+    ├── hardening2.test.js
+    ├── contract.test.js
+    └── architecture.test.js
 ```
+
+The repo ships no CI workflow, so uploading code triggers no GitHub Actions.
 
 Change history: [CHANGELOG.md](CHANGELOG.md).

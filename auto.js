@@ -63,7 +63,7 @@ var LifecycleKit = (function () {
     };
   }
 
-  // 职责：hook kind 映射
+  // 职责：hook kind 映射（内置表只读共享，自定义定义按实例隔离）
 
   /**
    * 内置 hook 类型 -> 执行 kind 映射。
@@ -122,18 +122,46 @@ var LifecycleKit = (function () {
     taskBackground: 'async',
   };
 
-  /** 用户通过 defineHook 注册的自定义 kind。 */
-  const CUSTOM_HOOK_KINDS = {};
+  /**
+   * 创建实例级自定义 hook 类型表。
+   * 每个 lifecycle 实例持有独立副本，defineHook 不再污染其它实例，reset 可回收。
+   * @returns {{ define: Function, getKind: Function, getTimeout: Function, clear: Function }} store
+   */
+  function createHookKindStore() {
+    const kinds = Object.create(null);
+    const timeouts = Object.create(null);
+    return {
+      define(type, kind = 'sync', timeout) {
+        if (typeof type !== 'string' || !type) return;
+        kinds[type] = kind;
+        if (typeof timeout === 'number') timeouts[type] = timeout;
+        else delete timeouts[type];
+      },
+      getKind(type) {
+        return kinds[type] ?? HOOK_KINDS[type] ?? 'sync';
+      },
+      getTimeout(type) {
+        return timeouts[type];
+      },
+      clear() {
+        for (const key of Object.keys(kinds)) delete kinds[key];
+        for (const key of Object.keys(timeouts)) delete timeouts[key];
+      },
+    };
+  }
 
-  /** 用户通过 defineHook 注册的自定义超时。 */
+  /** 模块级兼容回退表；仅在未提供实例 store 的独立调用中使用。 */
+  const CUSTOM_HOOK_KINDS = {};
   const CUSTOM_HOOK_TIMEOUTS = {};
 
   /**
    * 读取 hook 的 kind。
    * @param {string} type hook 类型
+   * @param {object} [store] 实例级 hook 类型表
    * @returns {'sync'|'deferred'|'async'} 执行 kind
    */
-  function getHookKind(type) {
+  function getHookKind(type, store) {
+    if (store) return store.getKind(type);
     return CUSTOM_HOOK_KINDS[type] ?? HOOK_KINDS[type] ?? 'sync';
   }
 
@@ -142,9 +170,14 @@ var LifecycleKit = (function () {
    * @param {string} type hook 类型
    * @param {'sync'|'deferred'|'async'} [kind='sync'] 执行 kind
    * @param {number} [timeout] 异步超时
+   * @param {object} [store] 实例级 hook 类型表
    * @returns {void}
    */
-  function defineHookKind(type, kind = 'sync', timeout) {
+  function defineHookKind(type, kind = 'sync', timeout, store) {
+    if (store) {
+      store.define(type, kind, timeout);
+      return;
+    }
     CUSTOM_HOOK_KINDS[type] = kind;
     if (typeof timeout === 'number') CUSTOM_HOOK_TIMEOUTS[type] = timeout;
   }
@@ -152,9 +185,11 @@ var LifecycleKit = (function () {
   /**
    * 读取自定义 hook 超时。
    * @param {string} type hook 类型
+   * @param {object} [store] 实例级 hook 类型表
    * @returns {number|undefined} 超时毫秒数
    */
-  function getHookTimeout(type) {
+  function getHookTimeout(type, store) {
+    if (store) return store.getTimeout(type);
     return CUSTOM_HOOK_TIMEOUTS[type];
   }
 
@@ -251,65 +286,92 @@ var LifecycleKit = (function () {
     return indexed.map((entry) => entry.hook);
   }
 
-  // 职责：once 标记
+  // 职责：once 执行标记（每实例独立 WeakMap，避免跨实例 hookId 串号）
 
+  /**
+   * 创建实例级 once 标记表。
+   * 不同实例的 hookId 均从 1 开始，若共享全局 marks 会对同一元素误判"已执行"，
+   * 因此标记表必须按实例隔离；WeakMap 键为元素或函数对象，不阻止 GC。
+   * @returns {{ hasRun: Function, markRun: Function, shouldRunOnce: Function, clear: Function }}
+   */
+  function createOnceStore() {
+    let marks = new WeakMap();
+
+    function hasRun(key, hookId) {
+      if (!key || (typeof key !== 'object' && typeof key !== 'function')) return false;
+      const ids = marks.get(key);
+      return ids ? ids.has(hookId) : false;
+    }
+
+    function markRun(key, hookId) {
+      if (!key || (typeof key !== 'object' && typeof key !== 'function')) return;
+      let ids = marks.get(key);
+      if (!ids) {
+        ids = new Set();
+        marks.set(key, ids);
+      }
+      ids.add(hookId);
+    }
+
+    function clear() {
+      // WeakMap 不可枚举，整体替换引用即可释放全部旧标记，由 GC 回收
+      marks = new WeakMap();
+    }
+
+    return {
+      hasRun,
+      markRun,
+      clear,
+      shouldRunOnce(key, hookId) {
+        if (hasRun(key, hookId)) return false;
+        markRun(key, hookId);
+        return true;
+      },
+      get marks() {
+        return marks;
+      },
+    };
+  }
+
+  /** 模块级兼容回退标记表；仅在未提供实例 store 的独立调用中使用。 */
   const marks = new WeakMap();
 
-  /**
-   * 判断某个 key 下的 hook 是否已执行。
-   * @param {object} key 元素或 hook 记录
-   * @param {number} hookId hook id
-   * @returns {boolean} 是否已执行
-   */
-  function hasRun(key, hookId) {
-    return marks.get(key)?.has(hookId) === true;
+  function hasRun(key, hookId, store) {
+    if (store) return store.hasRun(key, hookId);
+    if (!key || (typeof key !== 'object' && typeof key !== 'function')) return false;
+    const ids = marks.get(key);
+    return ids ? ids.has(hookId) : false;
   }
 
-  /**
-   * 记录某个 key 下的 hook 已执行。
-   * @param {object} key 元素或 hook 记录
-   * @param {number} hookId hook id
-   * @returns {void}
-   */
-  function markRun(key, hookId) {
-    if (key === null || (typeof key !== 'object' && typeof key !== 'function')) return;
-    let set = marks.get(key);
-    if (!set) {
-      set = new Set();
-      marks.set(key, set);
+  function markRun(key, hookId, store) {
+    if (store) {
+      store.markRun(key, hookId);
+      return;
     }
-    set.add(hookId);
+    if (!key || (typeof key !== 'object' && typeof key !== 'function')) return;
+    let ids = marks.get(key);
+    if (!ids) {
+      ids = new Set();
+      marks.set(key, ids);
+    }
+    ids.add(hookId);
   }
 
   /**
-   * 判断并记录 once 执行。
-   * @param {object} key 元素或 hook 记录
-   * @param {number} hookId hook id
-   * @returns {boolean} 是否应当执行
+   * 检查并执行一次性 hook，返回是否允许执行。
+   * @param {object} key 元素或 hook 引用
+   * @param {number|string} hookId hook 标识
+   * @param {object} [store] 实例级标记表
+   * @returns {boolean} 是否允许执行
    */
-  function shouldRunOnce(key, hookId) {
-    if (hasRun(key, hookId)) return false;
-    markRun(key, hookId);
+  function shouldRunOnce(key, hookId, store) {
+    if (hasRun(key, hookId, store)) return false;
+    markRun(key, hookId, store);
     return true;
   }
 
   // 职责：hook 耗时打点
 
-  let defaultOptions$1 = {};
-  let defaultConfigured$1 = false;
-
-  /**
-   * 配置兜底打点选项；仅首次生效，避免后创建的实例覆盖前一个实例的默认配置。
-   * 各实例通过自身的 options 隔离，互不干扰。
-   * @param {object} options 生命周期 options
-   * @returns {void}
-   */
-  function configureMetrics(options) {
-    if (!defaultConfigured$1) {
-      defaultOptions$1 = options || {};
-      defaultConfigured$1 = true;
-    }
-  }
 
   /**
    * 上报一次 hook 执行耗时。
@@ -317,7 +379,7 @@ var LifecycleKit = (function () {
    * @returns {void}
    */
   function emitMetric(metric) {
-    const options = metric.lc?.options ?? metric.options ?? defaultOptions$1;
+    const options = metric.lc?.options ?? metric.options ?? {};
     const { lc, options: _options, ...payload } = metric;
     if (typeof options.onMetric === 'function') {
       try {
@@ -341,8 +403,6 @@ var LifecycleKit = (function () {
 
   // 职责：错误收集与上报（按实例隔离，避免多实例互相污染）
 
-  let defaultOptions = {};
-  let defaultConfigured = false;
   /** 错误队列默认保留上限，避免长期运行或高频报错时无界增长导致内存泄漏。 */
   const DEFAULT_MAX_ERRORS = 100;
   /** 无实例时的默认错误队列（向后兼容导出）。 */
@@ -363,17 +423,6 @@ var LifecycleKit = (function () {
     if (queue.length > max) {
       // 丢弃最旧的错误，保留最近 max 条，避免 error/element 等引用长期滞留
       queue.splice(0, queue.length - max);
-    }
-  }
-
-  /**
-   * 配置兜底错误处理选项；仅首次生效，避免后创建的实例覆盖前一个实例的默认配置。
-   * 各实例通过自身的 options 隔离，互不干扰。
-   */
-  function configureErrors(options) {
-    if (!defaultConfigured) {
-      defaultOptions = options || {};
-      defaultConfigured = true;
     }
   }
 
@@ -398,7 +447,7 @@ var LifecycleKit = (function () {
 
   function handleError(err, ctx) {
     ctx = ctx || {};
-    const options = ctx.lc?.options ?? ctx.options ?? defaultOptions;
+    const options = ctx.lc?.options ?? ctx.options ?? {};
     const payload = {
       type: ctx.type,
       hookId: ctx.hookId,
@@ -420,7 +469,8 @@ var LifecycleKit = (function () {
         console.warn('[lifecycle-kit] hook error (no onError configured):', payload.type || 'unknown', err);
       }
     }
-    if (ctx.fatal) throw err;
+    // fatal 仅标记严重级别（payload.fatal / onError 可据此升级处理），
+    // 不在此处 throw 中断调度遍历，以保证后续 hook 与清理链收敛，与 Scope.dispose 容错语义一致。
   }
 
   // 职责：日志工具
@@ -580,6 +630,19 @@ var LifecycleKit = (function () {
   /** deferred 批次全部 settle 后的回调。 */
   const ON_DEFERRED_SETTLED = Symbol.for('lifecycle-kit.onDeferredSettled');
 
+  // 职责：以弱映射保存 lifecycle 实例的私有内部引用，避免在公共对象上暴露下划线属性。
+  const store = new WeakMap();
+
+  /** 关联实例与内部依赖（registry / scheduler / logger）。 */
+  function setInternals(lc, internals) {
+    if (lc && typeof lc === 'object') store.set(lc, internals);
+  }
+
+  /** 获取实例内部依赖；非 lifecycle 实例返回 undefined。 */
+  function getInternals(lc) {
+    return lc && typeof lc === 'object' ? store.get(lc) : undefined;
+  }
+
   // 职责：hook 调度
 
 
@@ -609,13 +672,17 @@ var LifecycleKit = (function () {
       options.logger && typeof options.logger.warn === 'function'
         ? options.logger
         : createLogger(instanceOptions);
+    // 实例级隔离状态：自定义 hook 类型表与 once 标记表
+    const internals = getInternals(lc);
+    const hookKinds = options.hookKinds ?? internals?.hookKinds ?? null;
+    const onceStore = options.onceStore ?? internals?.onceStore ?? null;
 
     function now() {
       return globalThis.performance?.now?.() ?? Date.now();
     }
 
     function timeoutFor(type) {
-      return getHookTimeout(type) ?? instanceOptions.hookTimeout ?? 3000;
+      return getHookTimeout(type, hookKinds) ?? instanceOptions.hookTimeout ?? 3000;
     }
 
     function collect(type, context) {
@@ -640,7 +707,7 @@ var LifecycleKit = (function () {
         (typeof el === 'object' || typeof el === 'function')
           ? el
           : hook;
-      return shouldRunOnce(key, hook.id);
+      return shouldRunOnce(key, hook.id, onceStore);
     }
 
     function report(hook, context, err) {
@@ -736,19 +803,27 @@ var LifecycleKit = (function () {
         const end = now();
         metric(hook, start, end, failed ? 'error' : 'complete');
         if (isPromise(result)) {
-          // 允许 sync hook 执行异步逻辑；同步部分立即执行，Promise settle 后再收敛 signal 与清理
+          // 允许 sync hook 执行异步逻辑；同步部分立即执行，Promise settle 后再收敛
+          // signal、清理与桥接事件，与 runDeferred 的异步 hook 事件时序保持一致。
+          // 返回值仅包含同步结果，异步结果通过 onMetric / 桥接事件传递。
           Promise.resolve(result).then(
-            () => finish('complete'),
+            () => {
+              finish('complete');
+              emitBridgeEvent(lc, type, context);
+            },
             (err) => {
               finish('error');
               report(hook, hookContext, err);
+              emitBridgeEvent(lc, type, context);
             },
           );
-        } else if (!failed) {
-          finish('complete');
-          results.push(result);
+        } else {
+          if (!failed) {
+            finish('complete');
+            results.push(result);
+          }
+          emitBridgeEvent(lc, type, context);
         }
-        emitBridgeEvent(lc, type, context);
       }
       return results;
     }
@@ -887,7 +962,7 @@ var LifecycleKit = (function () {
     }
 
     function run(type, context = {}) {
-      const kind = getHookKind(type);
+      const kind = getHookKind(type, hookKinds);
       if (kind === 'async') return runAsync(type, context);
       if (kind === 'deferred') return runDeferred(type, context);
       return runSync(type, context);
@@ -898,19 +973,6 @@ var LifecycleKit = (function () {
     }
 
     return { run, runSync, runAsync, sortHooks: sortHooks$1, collect };
-  }
-
-  // 职责：以弱映射保存 lifecycle 实例的私有内部引用，避免在公共对象上暴露下划线属性。
-  const store = new WeakMap();
-
-  /** 关联实例与内部依赖（registry / scheduler / logger）。 */
-  function setInternals(lc, internals) {
-    if (lc && typeof lc === 'object') store.set(lc, internals);
-  }
-
-  /** 获取实例内部依赖；非 lifecycle 实例返回 undefined。 */
-  function getInternals(lc) {
-    return lc && typeof lc === 'object' ? store.get(lc) : undefined;
   }
 
   // 职责：托管定时器
@@ -1173,6 +1235,18 @@ var LifecycleKit = (function () {
         return child;
       },
 
+      /** 从父 scope 的 children 列表移除自身，避免已释放的子 scope 被父级长期强引用。 */
+      detach() {
+        if (parent && typeof parent.removeChild === 'function') {
+          parent.removeChild(scope);
+        }
+      },
+
+      removeChild(child) {
+        const index = children.indexOf(child);
+        if (index >= 0) children.splice(index, 1);
+      },
+
       /**
        * 释放作用域资源。即使某个子作用域或清理项抛错也会继续清理其余资源，
        * 但会把所有清理错误汇总返回（空数组表示全部成功），避免异常被静默掩盖；
@@ -1310,13 +1384,44 @@ var LifecycleKit = (function () {
 
   /**
    * 创建元素生命周期管理器。
+   *
+   * 内存不变量：
+   * - bindings/scopes 使用 WeakMap，以 DOM 元素为弱键，避免库长期强引用已脱离文档的元素；
+   * - tracked 仅保存 WeakRef(el)，可枚举但不阻止 GC，遍历时清理已回收的引用；
+   * - 元素 scope 释放时调用 scope.detach() 从 rootScope.children 移除，
+   *   切断「rootScope -> 子 scope -> cleanup 闭包 -> record -> el」的强引用链；
+   * - registry 中该元素的 hook 在 scope cleanup 中一并注销。
+   * 元素只要仍在 DOM 或仍被外部引用就会保留绑定，因此移除后重新插入仍可 remount。
+   *
    * @param {object} lc 生命周期实例
    * @returns {object} 管理器
    */
   function createElementManager(lc) {
-    const bindings = new Map();
-    const scopes = new Map();
+    const bindings = new WeakMap();
+    const scopes = new WeakMap();
+    const tracked = new Set();
     let observer = null;
+
+    function track(el) {
+      if (typeof WeakRef === 'function') tracked.add(new WeakRef(el));
+      else tracked.add(el);
+    }
+
+    function deref(entry) {
+      return typeof WeakRef === 'function' && entry instanceof WeakRef ? entry.deref() : entry;
+    }
+
+    /** 遍历仍存活的绑定元素，并顺带回收已被 GC 的 WeakRef。 */
+    function forEachBound(fn) {
+      for (const entry of tracked) {
+        const el = deref(entry);
+        if (!el) {
+          tracked.delete(entry);
+          continue;
+        }
+        fn(el, bindings.get(el));
+      }
+    }
 
     function registerRecordHooks(record) {
       for (const [type, fns] of record.hookFns) {
@@ -1337,6 +1442,13 @@ var LifecycleKit = (function () {
       record.hookIds = [];
     }
 
+    /** 将状态机回退到 target 后强制迁移，集中处理 4 处重复的回退逻辑。 */
+    function forceTransition(el, target) {
+      if (transition(el, target)) return true;
+      resetState(el);
+      return transition(el, target);
+    }
+
     function ensureScope(record) {
       if (record.scope && !record.scope.disposed) return record.scope;
       const scope = lc.scope().createChild();
@@ -1352,10 +1464,7 @@ var LifecycleKit = (function () {
         ) {
           const state = getState(record.el);
           state.cancelled = true;
-          if (!transition(record.el, ElemStatus.UNMOUNTED)) {
-            resetState(record.el);
-            transition(record.el, ElemStatus.UNMOUNTED);
-          }
+          forceTransition(record.el, ElemStatus.UNMOUNTED);
           getState(record.el).cancelled = true;
           getInternals(lc).scheduler.run('unmount', {
             ...record.context,
@@ -1368,6 +1477,8 @@ var LifecycleKit = (function () {
         record.connected = !!record.el.isConnected;
         if (record.scope === scope) record.scope = null;
         if (scopes.get(record.el) === scope) scopes.delete(record.el);
+        // 从 rootScope.children 移除，切断父级对已释放 scope 的强引用
+        scope.detach();
       });
       return scope;
     }
@@ -1381,12 +1492,13 @@ var LifecycleKit = (function () {
 
     function syncConnections() {
       // 所有元素均已解绑时断开观察器，避免对大型 DOM 树的持续开销
-      if (bindings.size === 0) {
+      if (tracked.size === 0) {
         releaseObserver();
         return;
       }
-      for (const record of bindings.values()) {
-        const connected = !!record.el.isConnected;
+      forEachBound((el, record) => {
+        if (!record) return;
+        const connected = !!el.isConnected;
         if (connected && !record.connected) {
           record.connected = true;
           mountRecord(record);
@@ -1394,7 +1506,7 @@ var LifecycleKit = (function () {
           record.connected = false;
           unmountRecord(record);
         }
-      }
+      });
     }
 
     function ensureObserver() {
@@ -1423,9 +1535,7 @@ var LifecycleKit = (function () {
       }
 
       const isRemount = record.everMounted || status === ElemStatus.UNMOUNTED;
-      if (isRemount) {
-        resetState(el);
-      } else if (status === ElemStatus.ERROR || status === ElemStatus.UNMOUNTED) {
+      if (isRemount || status === ElemStatus.ERROR) {
         resetState(el);
       }
 
@@ -1437,10 +1547,7 @@ var LifecycleKit = (function () {
         transition(el, ElemStatus.READY);
       };
 
-      if (!transition(el, ElemStatus.SYNC_DONE)) {
-        resetState(el);
-        if (!transition(el, ElemStatus.SYNC_DONE)) return;
-      }
+      if (!forceTransition(el, ElemStatus.SYNC_DONE)) return;
       ensureScope(record);
       record.everMounted = true;
 
@@ -1470,10 +1577,7 @@ var LifecycleKit = (function () {
       const wasMounted = record.everMounted || state.status !== ElemStatus.IDLE;
       state.cancelled = true;
       if (state.status !== ElemStatus.UNMOUNTED) {
-        if (!transition(el, ElemStatus.UNMOUNTED)) {
-          resetState(el);
-          transition(el, ElemStatus.UNMOUNTED);
-        }
+        forceTransition(el, ElemStatus.UNMOUNTED);
       }
       getState(el).cancelled = true;
       if (wasMounted && record.active) {
@@ -1533,6 +1637,7 @@ var LifecycleKit = (function () {
         context: options?.context ?? {},
       };
       bindings.set(el, record);
+      track(el);
       ensureScope(record);
       ensureObserver();
 
@@ -1574,16 +1679,16 @@ var LifecycleKit = (function () {
 
     function reset() {
       releaseObserver();
-      for (const record of bindings.values()) {
+      forEachBound((el, record) => {
+        if (!record) return;
         if (record.scope) record.scope.dispose();
-        resetState(record.el);
+        resetState(el);
         record.connected = false;
         record.active = false;
         record.everMounted = false;
         record.hookIds = [];
-      }
-      bindings.clear();
-      scopes.clear();
+      });
+      tracked.clear();
     }
 
     return {
@@ -2323,40 +2428,6 @@ var LifecycleKit = (function () {
     }
   }
 
-  // 职责：View Transitions 桥接
-
-  /**
-   * 绑定 lc.viewTransition 方法。
-   * beforeTransition 为 async kind，必须 await 后再调用 updateFn，
-   * 避免异步 hook 与更新函数竞态。
-   *
-   * @param {object} lc 生命周期实例
-   * @returns {Function} lc.viewTransition
-   */
-  function bindViewTransition(lc) {
-    lc.viewTransition = async function viewTransition(updateFn) {
-      const doc = typeof document !== 'undefined' ? document : null;
-      if (!doc || typeof doc.startViewTransition !== 'function') {
-        await lc.run('beforeTransition', { updateFn, raw: updateFn });
-        const result = await updateFn();
-        lc.run('transitionUpdate', { updateFn, result, raw: result });
-        lc.run('afterTransition', { updateFn, raw: updateFn });
-        return result;
-      }
-
-      const transition = doc.startViewTransition(async () => {
-        await lc.run('beforeTransition', { updateFn, raw: updateFn });
-        const result = await updateFn();
-        lc.run('transitionUpdate', { updateFn, result, raw: result });
-        return result;
-      });
-      await transition.finished;
-      lc.run('afterTransition', { updateFn, raw: transition });
-      return transition;
-    };
-    return lc.viewTransition;
-  }
-
   // 职责：声明式属性解析
 
   const SELECTOR = [
@@ -2403,7 +2474,10 @@ var LifecycleKit = (function () {
     let current =
       (typeof window !== 'undefined' ? window : globalThis);
     for (const part of path.split('.')) {
-      if (current === null || current === undefined) return undefined;
+      if (!part || current === null || current === undefined) return undefined;
+      // 仅允许自有属性，避免解析出 constructor / __proto__ 等原型链成员
+      if (typeof current !== 'object' && typeof current !== 'function') return undefined;
+      if (!Object.prototype.hasOwnProperty.call(current, part)) return undefined;
       current = current[part];
     }
     return current;
@@ -2553,7 +2627,6 @@ var LifecycleKit = (function () {
       bindLazy(document, lc);
       bindPicture(document, lc);
       bindVisibility(lc);
-      bindViewTransition(lc);
     }
 
     function handleReady() {
@@ -2690,15 +2763,47 @@ var LifecycleKit = (function () {
     return proxy;
   }
 
-  // 职责：Trusted Types 封装（实际净化与校验，而非直接放行原始字符串）
+  // 职责：Trusted Types 封装与 HTML 白名单净化
 
-  const policies = new Map();
+  /**
+   * policy 按 lifecycle 实例隔离，避免多实例同名 policy 共享闭包导致选项解耦。
+   * WeakMap 以 lc 为键，实例被回收时其 policy 缓存一并回收。
+   */
+  const policiesByLc = new WeakMap();
+  /** 无实例上下文（直接调用 getTrustedTypesPolicy）时的兼容缓存。 */
+  const fallbackPolicies = new Map();
 
-  /** 可能携带可执行内容的标签，需整体移除。 */
-  const DANGEROUS_TAGS = [
-    'script', 'style', 'iframe', 'object', 'embed', 'link',
-    'meta', 'base', 'form', 'svg', 'math', 'template',
-  ];
+  function policyCacheFor(lc) {
+    if (lc && (typeof lc === 'object' || typeof lc === 'function')) {
+      let cache = policiesByLc.get(lc);
+      if (!cache) {
+        cache = new Map();
+        policiesByLc.set(lc, cache);
+      }
+      return cache;
+    }
+    return fallbackPolicies;
+  }
+
+  /** 整段移除（含子节点）的危险标签。 */
+  const DROP_TAGS = new Set([
+    'script', 'style', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'form', 'noscript',
+  ]);
+
+  /** 允许保留的标签白名单（不在白名单的标签解包，仅保留安全子节点与文本）。 */
+  const ALLOWED_TAGS = new Set([
+    'a', 'abbr', 'b', 'blockquote', 'br', 'caption', 'code', 'col', 'colgroup', 'dd', 'del',
+    'details', 'div', 'dl', 'dt', 'em', 'figcaption', 'figure', 'h1', 'h2', 'h3', 'h4', 'h5',
+    'h6', 'hr', 'i', 'img', 'ins', 'li', 'mark', 'ol', 'p', 'pre', 'q', 's', 'section', 'small',
+    'span', 'strong', 'sub', 'summary', 'sup', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead',
+    'time', 'tr', 'u', 'ul', 'wbr',
+  ]);
+
+  /** 允许保留的属性白名单。 */
+  const ALLOWED_ATTRS = new Set([
+    'href', 'src', 'alt', 'title', 'class', 'id', 'style', 'target', 'rel', 'colspan', 'rowspan',
+    'datetime', 'dir', 'lang', 'role', 'width', 'height', 'loading', 'aria-label', 'aria-hidden',
+  ]);
 
   /** 可能触发脚本执行的 URL 属性值协议。 */
   const DANGEROUS_SCHEME = /^\s*(?:javascript|vbscript|data\s*:\s*(?:text\/html|image\/svg\+xml))/i;
@@ -2719,24 +2824,82 @@ var LifecycleKit = (function () {
     return /^on[a-z]/.test(lower) || lower === 'srcdoc';
   }
 
-  /** 对 HTML 字符串做基础净化，移除脚本标签、事件处理器与危险协议。 */
-  function sanitizeHTML(raw) {
-    let s = String(raw);
-    for (const tag of DANGEROUS_TAGS) {
-      s = s.replace(
-        new RegExp(`<\\s*${tag}\\b[^>]*>[\\s\\S]*?<\\s*\\/\\s*${tag}\\s*>`, 'gi'),
-        '',
-      );
-      s = s.replace(new RegExp(`<\\s*${tag}\\b[^>]*\\/?>`, 'gi'), '');
+  /** 校验 URL 是否安全：剔除控制字符与空白后再判定协议，防止 java\nscript: 绕过。 */
+  function isSafeURL(value) {
+    const s = String(value).replace(/[\u0000-\u001F\u007F\s]+/g, '').toLowerCase();
+    if (!s || s.startsWith('#') || s.startsWith('/') || s.startsWith('./') || s.startsWith('../')) {
+      return true;
     }
-    // 移除 on* 事件处理器属性
-    s = s.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-    // 清除 URL 属性中的危险协议
-    s = s.replace(
-      /(\s(?:[a-z-]+:)?(?:href|src|action|formaction|poster|background)\s*=\s*["']?)\s*(?:javascript|vbscript|data\s*:\s*(?:text\/html|image\/svg\+xml))[^"'\s>>]*/gi,
-      '$1',
-    );
-    return s;
+    // 不含冒号的相对路径（如 "x"、"img/a.png"）安全
+    if (!s.includes(':')) return true;
+    return /^(?:https?|mailto|tel|ftp):/.test(s) ||
+      /^data:image\/(?:png|jpeg|gif|webp);base64,/.test(s);
+  }
+
+  function escapeText(raw) {
+    return String(raw)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function getDOMParser() {
+    return globalThis.DOMParser ?? globalThis.window?.DOMParser ?? null;
+  }
+
+  /**
+   * 基于 DOMParser + 标签/属性白名单净化 HTML。
+   * 不使用正则解析 HTML，避免 <scr<script>ipt>、畸形标签、属性编码等绕过。
+   * 无 DOMParser 环境（纯 SSR）时退化为纯文本转义，绝不返回可执行标记。
+   * @param {string} raw 原始 HTML
+   * @returns {string} 净化后的 HTML
+   */
+  function sanitizeHTML(raw) {
+    const s = String(raw ?? '');
+    const Parser = getDOMParser();
+    if (!Parser) return escapeText(s);
+
+    const doc = new Parser().parseFromString(s, 'text/html');
+    const out = doc.createElement('div');
+
+    function cleanChildren(source, target) {
+      for (const child of Array.from(source.childNodes)) {
+        if (child.nodeType === 3) {
+          target.appendChild(doc.createTextNode(child.nodeValue));
+        } else if (child.nodeType === 1) {
+          const tag = child.tagName.toLowerCase();
+          if (DROP_TAGS.has(tag)) continue;
+          if (!ALLOWED_TAGS.has(tag)) {
+            // 非危险但不在白名单的标签：解包保留安全子节点（template 走 content）
+            cleanChildren(child.content ?? child, target);
+            continue;
+          }
+          const el = doc.createElement(tag);
+          for (const attr of Array.from(child.attributes)) {
+            const name = attr.name.toLowerCase();
+            if (!ALLOWED_ATTRS.has(name) || isExecutableAttribute(name)) continue;
+            const value = attr.value;
+            if (isURIAttribute(name)) {
+              // 危险协议属性置空，保留结构（兼容 <a href="javascript:..."> -> <a href="">）
+              el.setAttribute(name, isSafeURL(value) ? value : '');
+              continue;
+            }
+            if (name === 'style' && /expression\s*\(|javascript\s*:|url\s*\(\s*['"]?\s*javascript:/i.test(value)) {
+              continue;
+            }
+            el.setAttribute(name, value);
+          }
+          cleanChildren(child, el);
+          target.appendChild(el);
+        }
+        // 注释、处理指令等节点一律丢弃
+      }
+    }
+
+    cleanChildren(doc.body, out);
+    return out.innerHTML;
   }
 
   /** 校验脚本/资源 URL 协议，拒绝可执行伪协议。 */
@@ -2764,24 +2927,30 @@ var LifecycleKit = (function () {
 
   function normalizeOptions(options = {}) {
     if (typeof options === 'string') {
-      return { mode: 'auto', name: options, clearOnDispose: true };
+      return { mode: 'auto', name: options, clearOnDispose: true, lc: null };
     }
     return {
       mode: options.trustedTypes ?? 'auto',
       name: options.trustedTypesPolicyName ?? options.trustedTypesPolicy ?? 'lifecycle-kit',
       logger: options.logger,
       clearOnDispose: options.clearOnDispose !== false,
+      lc: options.lc ?? options._lc ?? null,
     };
   }
 
   function resolveOptions(scope, options) {
-    if (options) return normalizeOptions(options);
-    if (scope?._lc?.options) return normalizeOptions(scope._lc.options);
-    return normalizeOptions({});
+    const resolved = options
+      ? normalizeOptions(options)
+      : scope?._lc?.options
+        ? normalizeOptions(scope._lc.options)
+        : normalizeOptions({});
+    if (!resolved.lc) resolved.lc = scope?._lc ?? null;
+    return resolved;
   }
 
-  function getPolicy(options) {
-    const { mode, name, logger } = normalizeOptions(options);
+  function getPolicy(options, explicitLc) {
+    const { mode, name, logger, lc } = normalizeOptions(options);
+    const cache = policyCacheFor(explicitLc ?? lc);
     if (mode === false || mode === 'off' || mode === 'false') return null;
     if (typeof window === 'undefined' || !window.trustedTypes) {
       if (mode === 'strict') throw new Error('Trusted Types 不可用（strict 模式）');
@@ -2791,17 +2960,17 @@ var LifecycleKit = (function () {
       if (mode === 'strict') throw new Error('Trusted Types createPolicy 不可用（strict 模式）');
       return null;
     }
-    const cached = policies.get(name);
+    const cached = cache.get(name);
     if (cached !== undefined) return cached;
     try {
       const policy = window.trustedTypes.createPolicy(name, {
         createHTML: (s) => sanitizeHTML(s),
         createScriptURL: (s) => sanitizeScriptURL(s),
       });
-      policies.set(name, policy);
+      cache.set(name, policy);
       return policy;
     } catch (err) {
-      policies.set(name, null);
+      cache.set(name, null);
       if (mode === 'strict') {
         throw new Error(`Trusted Types policy "${name}" 创建失败（strict 模式）`, {
           cause: err,
@@ -2818,7 +2987,8 @@ var LifecycleKit = (function () {
   }
 
   /**
-   * 安全写入 HTML：先净化，再经 Trusted Types policy 转换。
+   * 安全写入 HTML：先按白名单净化，再经 Trusted Types policy 转换。
+   * 无原生 Trusted Types 时仍执行白名单净化（非纯正则），需配合 CSP 使用。
    * @param {object} scope Scope
    * @param {Element} el 元素
    * @param {string} html HTML 字符串
@@ -2828,13 +2998,13 @@ var LifecycleKit = (function () {
   function safeHTML(scope, el, html, options) {
     if (!el) return;
     const resolved = resolveOptions(scope, options);
-    const policy = getPolicy(resolved);
+    const policy = getPolicy(resolved, resolved.lc);
     const clean = sanitizeHTML(html);
     const content = policy ? policy.createHTML(clean) : clean;
     el.innerHTML = content;
     if (resolved.clearOnDispose && scope && typeof scope.onCleanup === 'function') {
       scope.onCleanup(() => {
-        const current = getPolicy(resolved);
+        const current = getPolicy(resolved, resolved.lc);
         el.innerHTML = current ? current.createHTML('') : '';
       });
     }
@@ -2857,6 +3027,40 @@ var LifecycleKit = (function () {
     if (resolved.clearOnDispose && scope && typeof scope.onCleanup === 'function') {
       scope.onCleanup(() => el.removeAttribute(name));
     }
+  }
+
+  // 职责：View Transitions 桥接
+
+  /**
+   * 绑定 lc.viewTransition 方法。
+   * beforeTransition 为 async kind，必须 await 后再调用 updateFn，
+   * 避免异步 hook 与更新函数竞态。
+   *
+   * @param {object} lc 生命周期实例
+   * @returns {Function} lc.viewTransition
+   */
+  function bindViewTransition(lc) {
+    lc.viewTransition = async function viewTransition(updateFn) {
+      const doc = typeof document !== 'undefined' ? document : null;
+      if (!doc || typeof doc.startViewTransition !== 'function') {
+        await lc.run('beforeTransition', { updateFn, raw: updateFn });
+        const result = await updateFn();
+        lc.run('transitionUpdate', { updateFn, result, raw: result });
+        lc.run('afterTransition', { updateFn, raw: updateFn });
+        return result;
+      }
+
+      const transition = doc.startViewTransition(async () => {
+        await lc.run('beforeTransition', { updateFn, raw: updateFn });
+        const result = await updateFn();
+        lc.run('transitionUpdate', { updateFn, result, raw: result });
+        return result;
+      });
+      await transition.finished;
+      lc.run('afterTransition', { updateFn, raw: transition });
+      return transition;
+    };
+    return lc.viewTransition;
   }
 
   // 职责：生命周期工厂
@@ -2906,9 +3110,10 @@ var LifecycleKit = (function () {
         { worker: true, ssr: options.ssr },
       );
     }
-    configureErrors(options);
-    configureMetrics(options);
     const registry = createRegistry();
+    // 实例级隔离状态，避免多实例共享全局可变表导致串号或污染
+    const hookKinds = createHookKindStore();
+    const onceStore = createOnceStore();
     let rootScope = null;
     let manager = null;
     let contract = null;
@@ -3064,10 +3269,12 @@ var LifecycleKit = (function () {
     }
 
     function defineHook(type, definition = {}) {
-      defineHookKind(type, definition.kind ?? 'sync', definition.timeout);
+      defineHookKind(type, definition.kind ?? 'sync', definition.timeout, hookKinds);
     }
 
     function element(el, hooks, elementOptions = {}) {
+      // SSR/无 el 时创建 root 的子 scope：它进入 rootScope.children，
+      // reset() 中 rootScope.dispose() 会递归 dispose 所有子 scope，清理路径明确。
       if (!el) return root().createChild();
       if (domDisabled) {
         warnSSR('element', logger);
@@ -3136,6 +3343,9 @@ var LifecycleKit = (function () {
       clearNamespaces();
       // 仅显式要求时清空 hook 注册表，避免清空用户通过 on/once/register 注册的 hook
       if (resetOptions.clearHooks) registry.clear();
+      // 回收本实例的自定义 hook 类型与 once 标记，避免自定义定义无法回收
+      hookKinds.clear();
+      onceStore.clear();
       clearReportQueue(lc);
       rootScope = createScope(lc, null);
       if (options.autoBoot && !options.ssr) bootState?.boot();
@@ -3167,8 +3377,8 @@ var LifecycleKit = (function () {
     };
 
     rootScope = createScope(lc, null);
-    scheduler = createScheduler(registry, { lc, logger });
-    setInternals(lc, { registry, scheduler, logger });
+    scheduler = createScheduler(registry, { lc, logger, hookKinds, onceStore });
+    setInternals(lc, { registry, scheduler, logger, hookKinds, onceStore });
     manager = createElementManager(lc);
     contract = createContract(lc, manager);
     bootState = createBoot(lc);

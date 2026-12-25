@@ -44,7 +44,10 @@ export function resolveRef(name, root) {
   let current =
     root ?? (typeof window !== 'undefined' ? window : globalThis);
   for (const part of path.split('.')) {
-    if (current === null || current === undefined) return undefined;
+    if (!part || current === null || current === undefined) return undefined;
+    // 仅允许自有属性，避免解析出 constructor / __proto__ 等原型链成员
+    if (typeof current !== 'object' && typeof current !== 'function') return undefined;
+    if (!Object.prototype.hasOwnProperty.call(current, part)) return undefined;
     current = current[part];
   }
   return current;

@@ -1,4 +1,4 @@
-// 职责：hook kind 映射
+// 职责：hook kind 映射（内置表只读共享，自定义定义按实例隔离）
 
 /**
  * 内置 hook 类型 -> 执行 kind 映射。
@@ -57,18 +57,46 @@ export const HOOK_KINDS = {
   taskBackground: 'async',
 };
 
-/** 用户通过 defineHook 注册的自定义 kind。 */
-export const CUSTOM_HOOK_KINDS = {};
+/**
+ * 创建实例级自定义 hook 类型表。
+ * 每个 lifecycle 实例持有独立副本，defineHook 不再污染其它实例，reset 可回收。
+ * @returns {{ define: Function, getKind: Function, getTimeout: Function, clear: Function }} store
+ */
+export function createHookKindStore() {
+  const kinds = Object.create(null);
+  const timeouts = Object.create(null);
+  return {
+    define(type, kind = 'sync', timeout) {
+      if (typeof type !== 'string' || !type) return;
+      kinds[type] = kind;
+      if (typeof timeout === 'number') timeouts[type] = timeout;
+      else delete timeouts[type];
+    },
+    getKind(type) {
+      return kinds[type] ?? HOOK_KINDS[type] ?? 'sync';
+    },
+    getTimeout(type) {
+      return timeouts[type];
+    },
+    clear() {
+      for (const key of Object.keys(kinds)) delete kinds[key];
+      for (const key of Object.keys(timeouts)) delete timeouts[key];
+    },
+  };
+}
 
-/** 用户通过 defineHook 注册的自定义超时。 */
+/** 模块级兼容回退表；仅在未提供实例 store 的独立调用中使用。 */
+export const CUSTOM_HOOK_KINDS = {};
 export const CUSTOM_HOOK_TIMEOUTS = {};
 
 /**
  * 读取 hook 的 kind。
  * @param {string} type hook 类型
+ * @param {object} [store] 实例级 hook 类型表
  * @returns {'sync'|'deferred'|'async'} 执行 kind
  */
-export function getHookKind(type) {
+export function getHookKind(type, store) {
+  if (store) return store.getKind(type);
   return CUSTOM_HOOK_KINDS[type] ?? HOOK_KINDS[type] ?? 'sync';
 }
 
@@ -77,9 +105,14 @@ export function getHookKind(type) {
  * @param {string} type hook 类型
  * @param {'sync'|'deferred'|'async'} [kind='sync'] 执行 kind
  * @param {number} [timeout] 异步超时
+ * @param {object} [store] 实例级 hook 类型表
  * @returns {void}
  */
-export function defineHookKind(type, kind = 'sync', timeout) {
+export function defineHookKind(type, kind = 'sync', timeout, store) {
+  if (store) {
+    store.define(type, kind, timeout);
+    return;
+  }
   CUSTOM_HOOK_KINDS[type] = kind;
   if (typeof timeout === 'number') CUSTOM_HOOK_TIMEOUTS[type] = timeout;
 }
@@ -87,8 +120,10 @@ export function defineHookKind(type, kind = 'sync', timeout) {
 /**
  * 读取自定义 hook 超时。
  * @param {string} type hook 类型
+ * @param {object} [store] 实例级 hook 类型表
  * @returns {number|undefined} 超时毫秒数
  */
-export function getHookTimeout(type) {
+export function getHookTimeout(type, store) {
+  if (store) return store.getTimeout(type);
   return CUSTOM_HOOK_TIMEOUTS[type];
 }
